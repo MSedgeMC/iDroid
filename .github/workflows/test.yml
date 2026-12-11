@@ -133,8 +133,8 @@ jobs:
           file build/android/ikernel build/host/locktest build/host/pathtest build/host/maptest || true
       - name: Host tests
         run: |
+          set -o pipefail
           scripts/test-host.sh 2>&1 | tee hosttest.log
-          [ "$(grep -c '^done$' hosttest.log)" = 3 ]
       - name: Probe ikernel on an empty root
         run: |
           chmod 755 build/android/ikernel
