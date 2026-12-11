@@ -26,6 +26,8 @@ if [ -x "$CXX" ]; then
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/stattest.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/stattest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    tests/host/xattrtest.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/xattrtest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/spawnactionstest.cpp kernel/spawn_file_actions.cpp kernel/darwin.cpp kernel/path.cpp \
     -o build/host/spawnactionstest
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
@@ -35,10 +37,14 @@ elif [ ! -f build/host/locktest ] || [ ! -f build/host/pathtest ] || [ ! -f buil
   echo "test-host.sh: no NDK ($NDK) and no build/host binaries from another machine" >&2
   exit 1
 fi
-# fdtest and spawnactionstest need nothing of Android: without the NDK, this machine builds them.
+# fdtest, xattrtest and spawnactionstest need nothing of Android: without the NDK, this machine builds them.
 if [ "$TARGET" = local ] && [ ! -x build/host/fdtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/fdtest.cpp kernel/bsd_fd.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/fdtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/xattrtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/xattrtest.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/xattrtest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/spawnactionstest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
@@ -48,16 +54,18 @@ fi
 [ "$1" = build ] && exit 0
 if [ "$TARGET" = local ]; then
   . scripts/device.sh
-  chmod 755 build/host/locktest build/host/pathtest build/host/fdtest build/host/stattest build/host/spawnactionstest
+  chmod 755 build/host/locktest build/host/pathtest build/host/fdtest build/host/stattest build/host/xattrtest build/host/spawnactionstest
   build/host/pathtest
   build/host/fdtest
   build/host/stattest
+  build/host/xattrtest
   build/host/spawnactionstest
   exec build/host/locktest
 fi
-adb push -q build/host/locktest build/host/pathtest build/host/fdtest build/host/stattest build/host/spawnactionstest /data/local/tmp/idroid/ >/dev/null
+adb push -q build/host/locktest build/host/pathtest build/host/fdtest build/host/stattest build/host/xattrtest build/host/spawnactionstest /data/local/tmp/idroid/ >/dev/null
 adb shell /data/local/tmp/idroid/pathtest
 adb shell /data/local/tmp/idroid/fdtest
 adb shell /data/local/tmp/idroid/stattest
+adb shell /data/local/tmp/idroid/xattrtest
 adb shell /data/local/tmp/idroid/spawnactionstest
 adb shell /data/local/tmp/idroid/locktest
