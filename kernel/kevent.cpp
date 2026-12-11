@@ -8,6 +8,7 @@
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -75,6 +76,7 @@ struct Knote {
   uint64_t deadline; // timers (mach absolute)
   uint64_t interval; // timers, in absolute ticks (0: one-shot)
   bool in_epoll;
+  bool vnode;        // EVFILT_READ/WRITE on a regular file: XNU's vnode filter, not epoll
   bool sock_connected;  // EVFILT_SOCK: connect completed, now watching for disconnect
   bool wl_woken;     // workloop sync waiter: SYNC_WAKE arrived
   uint32_t p_execs, p_forks;  // EVFILT_PROC: the target's counters when last seen
@@ -563,8 +565,29 @@ void kick_timers() {
   queue_wake(&g_timer_seq, false);
 }
 
+// XNU's vnode filter (vfs_vnops.c), for a regular file: EVFILT_READ is ready while the
+// file pointer is not at the end of file, with data the offset to it (negative past it),
+// and EVFILT_WRITE is always ready, with data 1. epoll cannot watch a regular file
+// (EPERM), so the filter is evaluated here: when the knote is armed, after each delivery
+// and on each retrieval.
+bool vnode_ready(const Knote& k, int64_t* data) {
+  if (k.kev.filter == EVFILT_WRITE) {
+    *data = 1;
+    return true;
+  }
+  int avail = 0;
+  if (ioctl(static_cast<int>(k.kev.ident), FIONREAD, &avail) != 0) return false;
+  *data = avail;
+  return avail != 0;
+}
+
 void epoll_arm(int i) {
   Knote& k = g_knotes[i];
+  if (k.vnode) {
+    int64_t data;
+    if (vnode_ready(k, &data)) activate(i);
+    return;
+  }
   if (k.in_epoll || !epoll_events(k)) return;
   k.in_epoll = true;
   update_epoll(static_cast<int>(k.kev.ident));
@@ -693,10 +716,14 @@ int apply(int kq, const Kev& c) {
         timer_set(k);
         break;
       case EVFILT_READ:
-      case EVFILT_WRITE:
-        if (fcntl(static_cast<int>(c.ident), F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
+      case EVFILT_WRITE: {
+        int fd = static_cast<int>(c.ident);
+        if (fcntl(fd, F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
+        struct stat st;
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) k.vnode = true;
         epoll_arm(i);
         break;
+      }
       case EVFILT_SOCK:
         if (fcntl(static_cast<int>(c.ident), F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
         if (is_sock_connecting(static_cast<int>(c.ident))) epoll_arm(i);
@@ -804,6 +831,16 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
     case EVFILT_WRITE: {
       int fd = static_cast<int>(k.kev.ident);
       int avail = 0;
+      if (k.vnode) {
+        int64_t data = 0;
+        bool ready = vnode_ready(k, &data);
+        out->data = data;
+        k.active = false;
+        // kqueue(2): the filter runs again on retrieval, and an event whose condition no
+        // longer holds is not returned.
+        if (!ready) return false;
+        break;
+      }
       if (k.kev.filter == EVFILT_READ && ioctl(fd, FIONREAD, &avail) != 0) {
         // A listening socket: the data is its queue's length in XNU, which Linux does not
         // tell. One at least, or it would not be readable.
@@ -932,7 +969,12 @@ int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom,
   for (uint16_t cur = g_kqs[kq].knote_head; cur && nc < 128; cur = g_knotes[cur - 1].kq_next) {
     int i = cur - 1;
     Knote& k = g_knotes[i];
-    if (!k.enabled || !k.active || k.busy) continue;
+    if (!k.enabled || k.busy) continue;
+    if (!k.active && k.vnode) {
+      int64_t data;
+      if (vnode_ready(k, &data)) k.active = true;  // the file grew or the pointer moved
+    }
+    if (!k.active) continue;
     if (manager >= 0 && is_manager(k.kev.qos) != (manager == 1)) continue;
     cands[nc++] = i;
   }

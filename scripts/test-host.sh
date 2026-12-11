@@ -23,6 +23,8 @@ if [ -x "$CXX" ]; then
     tests/host/pathtest.cpp kernel/path.cpp kernel/darwin.cpp -o build/host/pathtest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/fdtest.cpp kernel/bsd_fd.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/fdtest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    tests/host/keventtest.cpp kernel/kevent.cpp -o build/host/keventtest
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
   echo "test-host.sh: no NDK ($NDK)" >&2
   exit 1
@@ -35,15 +37,27 @@ if [ "$TARGET" = local ] && [ ! -x build/host/fdtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/fdtest.cpp kernel/bsd_fd.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/fdtest
 fi
+# keventtest reads the kernel clock (cntvct_el0): it builds only on an arm64 machine.
+if [ "$TARGET" = local ] && [ ! -x build/host/keventtest ] && [ "$(uname -m)" = aarch64 ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    tests/host/keventtest.cpp kernel/kevent.cpp -o build/host/keventtest
+fi
 [ "$1" = build ] && exit 0
 if [ "$TARGET" = local ]; then
   . scripts/device.sh
   chmod 755 build/host/locktest build/host/pathtest build/host/fdtest
   build/host/pathtest
   build/host/fdtest
+  [ -x build/host/keventtest ] && build/host/keventtest
   exec build/host/locktest
 fi
 adb push -q build/host/locktest build/host/pathtest build/host/fdtest /data/local/tmp/idroid/ >/dev/null
+if [ -f build/host/keventtest ]; then
+  adb push -q build/host/keventtest /data/local/tmp/idroid/ >/dev/null
+fi
 adb shell /data/local/tmp/idroid/pathtest
 adb shell /data/local/tmp/idroid/fdtest
+if [ -f build/host/keventtest ]; then
+  adb shell /data/local/tmp/idroid/keventtest
+fi
 adb shell /data/local/tmp/idroid/locktest
