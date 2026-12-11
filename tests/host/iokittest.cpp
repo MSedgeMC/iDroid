@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "../../kernel/battery.h"
+#include "../../kernel/commpage.h"
 #include "../../kernel/gpu.h"
 #include "../../kernel/hostlink.h"
 #include "../../kernel/identity.h"
@@ -45,6 +46,10 @@ const Identity& get() {
   return i;
 }
 }  // namespace identity
+
+namespace commpage {
+uint64_t absolute_time() { return 0; }
+}  // namespace commpage
 
 namespace gpu {
 bool present() { return false; }
