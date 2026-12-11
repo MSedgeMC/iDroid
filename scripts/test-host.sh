@@ -21,20 +21,25 @@ if [ -x "$CXX" ]; then
     tests/host/locktest.cpp kernel/shm.cpp -o build/host/locktest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/pathtest.cpp kernel/path.cpp kernel/darwin.cpp -o build/host/pathtest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    tests/host/iokittest.cpp kernel/iokit.cpp kernel/path.cpp kernel/darwin.cpp kernel/shm.cpp kernel/log.cpp \
+    -o build/host/iokittest
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
   echo "test-host.sh: no NDK ($NDK)" >&2
   exit 1
-elif [ ! -f build/host/locktest ] || [ ! -f build/host/pathtest ]; then
+elif [ ! -f build/host/locktest ] || [ ! -f build/host/pathtest ] || [ ! -f build/host/iokittest ]; then
   echo "test-host.sh: no NDK ($NDK) and no build/host binaries from another machine" >&2
   exit 1
 fi
 [ "$1" = build ] && exit 0
 if [ "$TARGET" = local ]; then
   . scripts/device.sh
-  chmod 755 build/host/locktest build/host/pathtest
+  chmod 755 build/host/locktest build/host/pathtest build/host/iokittest
   build/host/pathtest
+  build/host/iokittest
   exec build/host/locktest
 fi
-adb push -q build/host/locktest build/host/pathtest /data/local/tmp/idroid/ >/dev/null
+adb push -q build/host/locktest build/host/pathtest build/host/iokittest /data/local/tmp/idroid/ >/dev/null
 adb shell /data/local/tmp/idroid/pathtest
+adb shell /data/local/tmp/idroid/iokittest
 adb shell /data/local/tmp/idroid/locktest
