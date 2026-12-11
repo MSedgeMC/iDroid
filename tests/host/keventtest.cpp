@@ -8,7 +8,6 @@
 //   scripts/test-host.sh
 #include <fcntl.h>
 #include <pthread.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -26,7 +25,6 @@
 #include "../../kernel/shm.h"
 #include "../../kernel/threads.h"
 #include "../../kernel/trap.h"
-#include "../../kernel/vm.h"
 
 // The kernel services kevent.cpp uses that this test does not exercise.
 namespace idroid {
@@ -47,8 +45,13 @@ void logf(const char* fmt, ...) {
 }
 
 namespace commpage {
-// One tick is one nanosecond: this test registers no timer that it waits on.
-uint64_t g_timebase_numer = 1, g_timebase_denom = 1;
+// The kernel clock, in nanoseconds: kevent converts to ticks and back with the same
+// timebase, so a timer waits the period it was given.
+uint64_t absolute_time() {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000 + static_cast<uint64_t>(ts.tv_nsec);
+}
 }  // namespace commpage
 
 namespace ipc {
@@ -73,6 +76,14 @@ namespace threads {
 void kevent_request(bool) {}
 void workloop_request(uint64_t, int32_t) {}
 }  // namespace threads
+
+namespace iokit {
+int g_disk_fd = -1;  // the test: this descriptor is a disk image
+bool fd_is_disk(int fd, struct stat* st, uint32_t*) {
+  if (fd != g_disk_fd) return false;
+  return fstat(fd, st) == 0;
+}
+}  // namespace iokit
 
 struct ThreadHost;
 ThreadHost* current_thread() { return nullptr; }
@@ -128,16 +139,6 @@ static int kev(const Ev* changes, int nchanges, Ev* events, int nevents,
 }
 
 int main() {
-  // now_abs() reads the timebase offset from the commpage; nothing else of it is used.
-  void* page = mmap(reinterpret_cast<void*>(vm::kCommpage), 4096, PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-  if (page != reinterpret_cast<void*>(vm::kCommpage)) {
-    perror("mmap commpage");
-    return 1;
-  }
-  uint64_t offset = 0;
-  memcpy(reinterpret_cast<void*>(vm::kCommpage + 0x88), &offset, 8);
-
   trap::Sys q = kevent::kqueue_create();
   if (q.err) {
     fprintf(stderr, "kqueue: errno %d\n", q.err);
@@ -163,12 +164,35 @@ int main() {
 
   struct timespec now = {0, 0};
   Ev ch{}, ev[4];
+  int n;
+
+  // A disk image (/dev/disk0s1 is a host regular file) is a block device to the guest,
+  // which the vnode filter does not serve: no readiness event for it.
+  char dpath[256];
+  snprintf(dpath, sizeof dpath, "%s/keventdisk.XXXXXX", tmp);
+  int disk = mkstemp(dpath);
+  if (disk < 0) {
+    perror("mkstemp disk");
+    return 1;
+  }
+  unlink(dpath);
+  check(write(disk, "disk", 4) == 4, "write the disk image");
+  lseek(disk, 0, SEEK_SET);
+  iokit::g_disk_fd = disk;
+  ch = {};
+  ch.ident = static_cast<uint64_t>(disk);
+  ch.filter = kRead;
+  ch.flags = kAdd;
+  n = kev(&ch, 1, ev, 4, &now);
+  check(n == 0, "EVFILT_READ on a disk image: no vnode event");
+  close(disk);
+  ch = {};
 
   // A file with data at the offset: EVFILT_READ is ready, data is the offset to the end.
   ch.ident = static_cast<uint64_t>(fd);
   ch.filter = kRead;
   ch.flags = kAdd;
-  int n = kev(&ch, 1, ev, 4, &now);
+  n = kev(&ch, 1, ev, 4, &now);
   check(n == 1 && ev[0].filter == kRead && ev[0].data == 11,
         "EVFILT_READ at offset 0: one event, data 11");
 
@@ -193,6 +217,12 @@ int main() {
   lseek(fd, 11, SEEK_SET);  // the write moved the pointer to the new end
   n = kev(nullptr, 0, ev, 4, &now);
   check(n == 1 && ev[0].data == 4, "EVFILT_READ after the append: data 4");
+
+  // Exactly 4 GiB to the end: FIONREAD's 32-bit int answered 0 there, losing the event.
+  check(ftruncate(fd, 4ll << 30) == 0, "make a 4 GiB sparse file");
+  lseek(fd, 0, SEEK_SET);
+  n = kev(nullptr, 0, ev, 4, &now);
+  check(n == 1 && ev[0].data == (4ll << 30), "EVFILT_READ with 4 GiB to the end: data 4 GiB");
 
   // EVFILT_WRITE on a regular file is always ready, with data 1: the man page says the
   // filter is not supported for vnodes, but XNU's vn_kqfilter takes a regular vnode and

@@ -19,6 +19,7 @@
 
 #include "commpage.h"
 #include "darwin.h"
+#include "iokit.h"
 #include "ipc.h"
 #include "lock.h"
 #include "log.h"
@@ -241,14 +242,7 @@ std::atomic<uint32_t> g_timer_seq{0};
 pthread_t g_timer_thread;
 bool g_threads_started = false;
 
-uint64_t now_abs() {
-  uint64_t t;
-  asm volatile("isb; mrs %0, cntvct_el0" : "=r"(t));
-  uint64_t off;
-  memcpy(&off, reinterpret_cast<void*>(vm::kCommpage + 0x88), 8);
-  return t + off;
-}
-uint64_t ns_to_abs(uint64_t ns) { return ns * commpage::g_timebase_denom / commpage::g_timebase_numer; }
+uint64_t ns_to_abs(uint64_t ns) { return ns * commpage::kTimebaseDenom / commpage::kTimebaseNumer; }
 
 void signal_kq(int kq);
 
@@ -468,7 +462,7 @@ void* timer_main(void*) {
     uint64_t next = UINT64_MAX;
     {
       KevHold h;
-      uint64_t now = now_abs();
+      uint64_t now = commpage::absolute_time();
       for (int i = 0; i < g_knote_end; ++i) {
         Knote& k = g_knotes[i];
         if (!k.used || k.kev.filter != EVFILT_TIMER || !k.deadline) continue;
@@ -488,17 +482,17 @@ void* timer_main(void*) {
     }
     // The watchdog runs once a second (this loop also turns whenever a timer is set).
     {
-      uint64_t now = now_abs(), sec = ns_to_abs(1000000000ull);
+      uint64_t now = commpage::absolute_time(), sec = ns_to_abs(1000000000ull);
       if (now >= watchdog_at) {
         wl_watchdog();
-        watchdog_at = now_abs() + sec;
+        watchdog_at = commpage::absolute_time() + sec;
       }
       if (next == UINT64_MAX || next > watchdog_at) next = watchdog_at;
     }
     struct timespec ts, *tp = nullptr;
     if (next != UINT64_MAX) {
-      uint64_t now = now_abs();
-      uint64_t ns = next > now ? (next - now) * commpage::g_timebase_numer / commpage::g_timebase_denom : 0;
+      uint64_t now = commpage::absolute_time();
+      uint64_t ns = next > now ? (next - now) * commpage::kTimebaseNumer / commpage::kTimebaseDenom : 0;
       ts = {static_cast<time_t>(ns / 1000000000), static_cast<long>(ns % 1000000000)};
       tp = &ts;
     }
@@ -575,10 +569,15 @@ bool vnode_ready(const Knote& k, int64_t* data) {
     *data = 1;
     return true;
   }
-  int avail = 0;
-  if (ioctl(static_cast<int>(k.kev.ident), FIONREAD, &avail) != 0) return false;
-  *data = avail;
-  return avail != 0;
+  int fd = static_cast<int>(k.kev.ident);
+  struct stat st;
+  if (fstat(fd, &st) != 0) return false;
+  off_t off = lseek(fd, 0, SEEK_CUR);
+  if (off < 0) return false;
+  // Not FIONREAD: its answer is a 32-bit int on Linux, so a file with exactly 4 GiB to
+  // the end reads as 0, and a multiple of 4 GiB as a small remainder.
+  *data = static_cast<int64_t>(st.st_size) - static_cast<int64_t>(off);
+  return *data != 0;
 }
 
 void epoll_arm(int i) {
@@ -610,11 +609,11 @@ void timer_set(Knote& k) {
       clock_gettime(CLOCK_REALTIME, &ts);
       uint64_t now_ns = static_cast<uint64_t>(ts.tv_sec) * 1000000000 + ts.tv_nsec;
       uint64_t target = (f & 0x4) ? v : (f & 0x2) ? v * 1000ull : (f & 0x1) ? v * 1000000000ull : v * 1000000ull;
-      k.deadline = now_abs() + (target > now_ns ? ns_to_abs(target - now_ns) : 0);
+      k.deadline = commpage::absolute_time() + (target > now_ns ? ns_to_abs(target - now_ns) : 0);
     }
     k.interval = 0;
   } else {
-    k.deadline = now_abs() + ticks;
+    k.deadline = commpage::absolute_time() + ticks;
     k.interval = (k.kev.flags & EV_ONESHOT) ? 0 : ticks;
   }
   k.fired = 0;
@@ -720,7 +719,10 @@ int apply(int kq, const Kev& c) {
         int fd = static_cast<int>(c.ident);
         if (fcntl(fd, F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
         struct stat st;
-        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) k.vnode = true;
+        // A disk image is a regular file on the host but a block device to the guest,
+        // which XNU's vnode filter refuses: not a vnode here.
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && !iokit::fd_is_disk(fd, &st))
+          k.vnode = true;
         epoll_arm(i);
         break;
       }
