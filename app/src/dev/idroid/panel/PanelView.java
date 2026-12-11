@@ -22,7 +22,6 @@ import android.view.Window;
 import android.view.WindowManager;
 
 import java.nio.ByteBuffer;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -97,6 +96,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     // seen and when, and when the first after it came (0: none yet).
     private long readyAt, framesAtReady, framesSeen, lastFrameAt, firstFrameAt;
     private long linkFrames;           // guarded by lock: the ones the link brought
+    // The host pictures' size the rectangle was made for (0 where it is not made for them: the
+    // link's frames, a watch, no link). Main thread's; the link's reads it and posts back.
+    private volatile long laidOutSize;
     private final RectF screen = new RectF();
     private int exclusionWidth, exclusionHeight;  // main thread: last bounds sent to gesture exclusion
     private float exclusionDensity;
@@ -175,6 +177,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         onConnection(link, false);
     }
 
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        int hz = requestedHz;
+        if (hz > 0) onRefreshRate(hz);
+    }
+
     // ---- drawing ----
 
     @Override
@@ -194,9 +203,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     /**
-     * Excludes the middle 200 dp of the left and right edges (Android's per-edge cap) from
-     * system Back gestures while iOS is showing, and clears exclusions while iOS is unavailable
-     * so Android Back still exits the task during boot, sleep, or disconnect.
+     * Excludes the middle 200 dp of the left edge (Android's per-edge cap) from system Back
+     * gestures while iOS is showing, and clears exclusions while iOS is unavailable so Android
+     * Back still exits the task during boot, sleep, or disconnect. The right edge is left to
+     * Android along its whole length: a back from it is iOS's Home (MainActivity), which a strip
+     * of the edge where it did nothing would make hard to find. That costs the few swipes iOS
+     * apps take from the right edge (Safari's forward): they reached iOS in that strip alone
+     * before, and reach it nowhere on the edge now.
      */
     @android.annotation.TargetApi(29)
     private void updateGestureExclusion(int width, int height) {
@@ -220,9 +233,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         exclusionHeight = height;
         exclusionDensity = density;
         int exclTop = (height - exclH) / 2;
-        setSystemGestureExclusionRects(Arrays.asList(
-                new Rect(0, exclTop, exclW, exclTop + exclH),
-                new Rect(width - exclW, exclTop, width, exclTop + exclH)));
+        setSystemGestureExclusionRects(Collections.singletonList(
+                new Rect(0, exclTop, exclW, exclTop + exclH)));
     }
 
     @Override
@@ -233,7 +245,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         DisplayLink.surface(this, holder.getSurface());
         placeLayer();
-        if (requestedHz > 0) DisplayLink.frameRate(this, requestedHz);
+        int hz = requestedHz;
+        if (hz > 0) onRefreshRate(hz);
         draw();
         keepMoving();
     }
@@ -255,14 +268,32 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     /** The panel's rectangle: as large as fits, in the middle. */
     private void layoutScreen(int width, int height) {
         float aspect = defaultAspect;
+        int panelWidth = 0, panelHeight = 0;
+        long hostSize = 0;  // the host's, where the layout is made for it
         synchronized (lock) {
-            if (frame != null) aspect = (float) frame.getWidth() / frame.getHeight();
+            if (frame != null) {
+                aspect = (float) frame.getWidth() / frame.getHeight();
+                panelWidth = frame.getWidth();
+                panelHeight = frame.getHeight();
+            }
+        }
+        if (panelWidth == 0 && !watch) {
+            // Hardware rendering: the pictures go to the layer, not through the link's frames, so
+            // the shape is the one the host's pictures carry, which is the guest's panel. Without
+            // it the panel keeps the shape Device gives: the iPhone's, however the guest draws.
+            // A watch keeps Device's: the GPU's host draws the iPhone's panel there too, and the
+            // case around the panel is sized from the watch's own (WatchCase).
+            hostSize = DisplayLink.frameSize();
+            int w = (int) (hostSize >>> 32), h = (int) hostSize;
+            if (w > 0 && h > 0) {
+                aspect = (float) w / h;
+                panelWidth = w;
+                panelHeight = h;
+            } else {
+                hostSize = 0;
+            }
         }
         float w = Math.min(width, height * aspect), h;
-        int panelWidth;
-        synchronized (lock) {
-            panelWidth = frame != null ? frame.getWidth() : 0;
-        }
         if (watch) {
             w *= WATCH_FILL;
             if (panelWidth == 0) panelWidth = Device.WATCH.panelWidth;
@@ -271,6 +302,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         h = w / aspect;
         pixelScale = panelWidth > 0 ? w / panelWidth : 0;
+        laidOutSize = hostSize;  // 0 where the rectangle is not made for the host's pictures
         float left = (width - w) / 2, top = (height - h) / 2;
         synchronized (lock) {
             screen.set(left, top, left + w, top + h);
@@ -360,6 +392,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private void draw() {
         synchronized (drawLock) {  // the link's thread, the main one and a boot's all draw
             float alpha;
+            boolean byFrame;
+            synchronized (lock) {
+                if (!surfaceReady) return;
+                byFrame = frame == null;  // the link's pictures, not the GPU's, are the panel here
+            }
+            // The link's frames give the shape once they come; under hardware rendering none do,
+            // so the shape is the size its pictures carry, and a size that is not the one the
+            // rectangle was made for makes it again (the first picture comes after the surface's
+            // first layout; the app coming back to the front makes one too).
+            if (byFrame) layoutByFrameSize();
             synchronized (lock) {
                 if (!surfaceReady) return;
                 Canvas c = getHolder().lockHardwareCanvas();
@@ -422,6 +464,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         c.translate(screen.centerX() - room / 2, screen.centerY());
         detail.draw(c);
         c.restore();
+    }
+
+    /**
+     * Lays the panel out again where the host's pictures are a size the rectangle was not made
+     * for. The main thread's: the link calls it through DisplayLink.onFrameSize, and a draw does
+     * it too, for a picture that came while the view was drawing.
+     */
+    void layoutByFrameSize() {
+        long size = DisplayLink.frameSize();
+        if (size == 0 || size == laidOutSize || watch) return;
+        if (getWidth() <= 0 || getHeight() <= 0) return;
+        layoutScreen(getWidth(), getHeight());
     }
 
     /** Keeps the picture moving while the animation tells its story or fades, or may soon start. */
@@ -757,8 +811,45 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
+    static final int EDGE_NONE = 0, EDGE_LEFT = 1, EDGE_RIGHT = 2;
+    /** How far from a side edge a finger comes down for Android's back gesture, at most. */
+    private static final float BACK_EDGE_DP = 64f;
+    private float downX = -1;  // main thread: where the touch under way came down, -1: none
+    private int takenEdge;     // main thread: see takenEdge()
+
+    /**
+     * Before Android 14 a back says nothing of its gesture. But the gesture begins as a touch
+     * of this view's, which Android takes away (ACTION_CANCEL) once it sees a back in it: where
+     * that touch came down says the edge.
+     */
+    private void noteEdge(MotionEvent e) {
+        int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            downX = e.getX();
+            takenEdge = EDGE_NONE;
+        } else if (action == MotionEvent.ACTION_UP) {
+            downX = -1;
+        } else if (action == MotionEvent.ACTION_CANCEL && downX >= 0) {
+            float edge = Math.min(getWidth() / 4f, BACK_EDGE_DP * getResources().getDisplayMetrics().density);
+            takenEdge = downX <= edge ? EDGE_LEFT : downX >= getWidth() - edge ? EDGE_RIGHT : EDGE_NONE;
+            downX = -1;
+        }
+    }
+
+    /**
+     * The side edge at which the last touch came down, if Android took that touch away and none
+     * has come down since (EDGE_NONE otherwise): the edge of the back gesture that ends now.
+     * Asked once: the answer is forgotten.
+     */
+    int takenEdge() {
+        int edge = takenEdge;
+        takenEdge = EDGE_NONE;
+        return edge;
+    }
+
     @Override
     public boolean onTouchEvent(MotionEvent e) {
+        noteEdge(e);  // before the pose: the edge is this screen's, not the turned panel's
         android.graphics.Matrix back = null;
         if (canPose()) {  // the GPU's layer lies flat, whatever the pose was when it came
             synchronized (lock) {
