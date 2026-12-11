@@ -24,6 +24,7 @@
 #include <utility>
 
 #include "bsd_fd.h"
+#include "commpage.h"
 #include "hostlink.h"
 #include "iokit.h"
 #include "darwin.h"
@@ -122,7 +123,6 @@ void disk_stat(struct stat* st, bool raw, uint32_t rdev) {
   st->st_mode = (raw ? S_IFCHR : S_IFBLK) | 0640;
   st->st_nlink = 1;
   st->st_gid = 5;  // operator
-  st->st_rdev = rdev;
   st->st_ino = 0x300 + (rdev & 0xff) * 2 + raw;
   st->st_blksize = 4096;
 }
@@ -217,6 +217,7 @@ Sys do_stat(const char* host_path, bool follow, uint64_t out) {
   if (r != 0 && errno == ENOENT && disk_node(host_path, &raw, &rdev, nullptr)) {
     disk_stat(&st, raw, rdev);
     d::stat_from_linux(st, gp<d::stat64_>(out));
+    gp<d::stat64_>(out)->rdev = static_cast<int32_t>(rdev);  // Darwin's already (iokit)
     return Sys::ok();
   }
   if (r != 0) return Sys::fail(d::err(errno));
@@ -1064,6 +1065,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (S_ISREG(st.st_mode) && host_path_is_disk(hp, &rdev)) {
         disk_stat(&st, true, rdev);
         d::stat_from_linux(st, gp<d::stat64_>(a[1]));
+        gp<d::stat64_>(a[1])->rdev = static_cast<int32_t>(rdev);  // Darwin's already (iokit)
         return Sys::ok();
       }
       d::apply_guest_mode(st, hp, fd);
@@ -1346,11 +1348,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         memcpy(gp<uint8_t>(a[0]), v, 16);
       }
       if (a[2]) {
-        uint64_t t;
-        asm volatile("isb; mrs %0, cntvct_el0" : "=r"(t));
-        uint64_t off;
-        memcpy(&off, gp<uint8_t>(vm::kCommpage + 0x88), 8);
-        t += off;
+        uint64_t t = commpage::absolute_time();
         memcpy(gp<uint8_t>(a[2]), &t, 8);
       }
       return Sys::ok(0, 0);

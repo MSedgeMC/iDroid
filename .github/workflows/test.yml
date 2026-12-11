@@ -94,6 +94,7 @@ jobs:
             build/android/ikernel-base
             build/host/locktest
             build/host/pathtest
+            build/host/stattest
           if-no-files-found: error
 
   fwprep:
