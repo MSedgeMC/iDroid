@@ -23,6 +23,8 @@ if [ -x "$CXX" ]; then
     tests/host/locktest.cpp kernel/shm.cpp kernel/bsd_lock.cpp kernel/proc.cpp kernel/darwin.cpp \
     -o build/host/locktest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    tests/host/waittest.cpp kernel/shm.cpp -o build/host/waittest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/pathtest.cpp kernel/path.cpp kernel/darwin.cpp -o build/host/pathtest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     -I kernel tests/host/vmtest.cpp kernel/vm.cpp -o build/host/vmtest
@@ -48,7 +50,7 @@ if [ -x "$CXX" ]; then
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
   echo "test-host.sh: no NDK ($NDK)" >&2
   exit 1
-elif [ ! -f build/host/locktest ] || [ ! -f build/host/pathtest ] || [ ! -f build/host/stattest ] || [ ! -f build/host/torchtest ] || [ ! -f build/host/iokittest ] || [ ! -f build/host/vmtest ]; then
+elif [ ! -f build/host/locktest ] || [ ! -f build/host/pathtest ] || [ ! -f build/host/waittest ] || [ ! -f build/host/stattest ] || [ ! -f build/host/torchtest ] || [ ! -f build/host/iokittest ] || [ ! -f build/host/vmtest ]; then
   echo "test-host.sh: no NDK ($NDK) and no build/host binaries from another machine" >&2
   exit 1
 fi
@@ -86,11 +88,12 @@ fi
 [ "$1" = build ] && exit 0
 if [ "$TARGET" = local ]; then
   . scripts/device.sh
-  chmod 755 build/host/locktest build/host/pathtest build/host/vmtest build/host/fdtest build/host/socktest build/host/stattest build/host/xattrtest build/host/torchtest build/host/machotest build/host/msgtest build/host/iokittest build/host/signtest
+  chmod 755 build/host/locktest build/host/pathtest build/host/vmtest build/host/fdtest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/torchtest build/host/machotest build/host/msgtest build/host/iokittest build/host/signtest
   build/host/machotest
   build/host/pathtest
   build/host/vmtest
   build/host/fdtest
+  build/host/waittest
   build/host/socktest
   build/host/stattest
   build/host/xattrtest
@@ -100,11 +103,12 @@ if [ "$TARGET" = local ]; then
   build/host/signtest
   exec build/host/locktest
 fi
-adb push -q build/host/locktest build/host/pathtest build/host/vmtest build/host/fdtest build/host/socktest build/host/stattest build/host/xattrtest build/host/torchtest build/host/machotest build/host/msgtest build/host/iokittest build/host/signtest /data/local/tmp/idroid/ >/dev/null
+adb push -q build/host/locktest build/host/pathtest build/host/vmtest build/host/fdtest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/torchtest build/host/machotest build/host/msgtest build/host/iokittest build/host/signtest /data/local/tmp/idroid/ >/dev/null
 adb shell /data/local/tmp/idroid/machotest
 adb shell /data/local/tmp/idroid/pathtest
 adb shell /data/local/tmp/idroid/vmtest
 adb shell /data/local/tmp/idroid/fdtest
+adb shell /data/local/tmp/idroid/waittest
 adb shell /data/local/tmp/idroid/socktest
 adb shell /data/local/tmp/idroid/stattest
 adb shell /data/local/tmp/idroid/xattrtest
