@@ -1,37 +1,67 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Host test of path::resolve (built for Android, run on the device): a guest path keeps
-// what the file system call decides on. A path that ends in a slash names a directory,
-// and the host lookup only knows that if the slash is still there when it sees it.
+// Host test of path::resolve (built for Android, run on the device): "." and ".." are
+// looked up inside a directory, as XNU's namei does, so a path prefix that is a file is
+// ENOTDIR and one that is not there ENOENT; symbolic links are resolved before them.
+// A guest path keeps what the file system call decides on too: a path that ends in a
+// slash names a directory, and the host lookup only knows that if the slash is still
+// there when it sees it.
 //   scripts/test-host.sh
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <cerrno>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
 
+#include "../../kernel/darwin.h"
 #include "../../kernel/path.h"
 
-namespace {
+namespace idroid {
+uint32_t g_log_mask = 0;
+void logf(const char* fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  vfprintf(stderr, fmt, ap);
+  va_end(ap);
+  fputc(10, stderr);
+}
+[[noreturn]] void fatal(const char* fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  vfprintf(stderr, fmt, ap);
+  va_end(ap);
+  abort();
+}
+}  // namespace idroid
 
-int g_failures = 0;
+using namespace idroid;
 
-void check(bool ok, const char* what, const char* detail = "") {
-  printf("%s: %s%s%s\n", ok ? "ok" : "FAIL", what, ok || !detail[0] ? "" : " -> ", detail);
-  if (!ok) ++g_failures;
+static int failures;
+
+// What a check that passes a resolved host path around carries.
+static char g_host[path::kMax];
+
+static void check(bool ok, const char* what, const char* detail = "") {
+  if (ok) {
+    printf("ok %s\n", what);
+  } else {
+    fprintf(stderr, "FAIL %s%s%s\n", what, detail[0] ? " -> " : "", detail);
+    ++failures;
+  }
 }
 
-bool ends_with(const char* s, const char* end) {
+static bool ends_with(const char* s, const char* end) {
   size_t n = strlen(s), m = strlen(end);
   return n >= m && strcmp(s + n - m, end) == 0;
 }
 
 // Resolves p, then opens the host path; the errno (0 when it opened) is the result.
-int resolve_open(const char* p, bool follow, char* host, int flags = O_RDONLY) {
-  int e = idroid::path::resolve(p, follow, host);
+static int resolve_open(const char* p, bool follow, char* host, int flags = O_RDONLY) {
+  int e = path::resolve(p, follow, host);
   if (e) return e;
   int fd = open(host, flags);
   int result = fd < 0 ? errno : 0;
@@ -39,65 +69,107 @@ int resolve_open(const char* p, bool follow, char* host, int flags = O_RDONLY) {
   return result;
 }
 
-}  // namespace
+// Resolves path; it has to fail with want (0: succeed), into host_want when given.
+static void expect(const char* path_want, int want, const char* host_want = nullptr,
+                   bool follow = true) {
+  char host[path::kMax];
+  int e = path::resolve(path_want, follow, host);
+  if (e != want) {
+    fprintf(stderr, "FAIL %s: errno %d, want %d\n", path_want, e, want);
+    ++failures;
+  } else if (want == 0 && host_want && strcmp(host, host_want) != 0) {
+    fprintf(stderr, "FAIL %s: host %s, want %s\n", path_want, host, host_want);
+    ++failures;
+  } else {
+    printf("ok %s\n", path_want);
+  }
+}
 
 int main() {
-  // A scratch tree beside this program (writable where the test runs: a device's
-  // /data/local/tmp/idroid, or the checkout on a local target).
-  char root[4096];
-  ssize_t n = readlink("/proc/self/exe", root, sizeof root - 1);
-  if (n <= 0) { printf("FAIL: /proc/self/exe\n"); return 1; }
-  root[n] = 0;
-  char* slash = strrchr(root, '/');
-  if (!slash) { printf("FAIL: /proc/self/exe\n"); return 1; }
-  strcpy(slash + 1, "pathtest.XXXXXX");
-  if (!mkdtemp(root)) { printf("FAIL: mkdtemp\n"); return 1; }
-  idroid::path::set_root(root);
-  char p[sizeof root + 64];
-  auto at = [&](const char* name) {
-    snprintf(p, sizeof p, "%s/%s", root, name);
-    return p;
-  };
-  mkdir(at("d"), 0755);
-  int f = open(at("f"), O_CREAT | O_WRONLY, 0644);
-  if (f >= 0) close(f);
-  snprintf(p, sizeof p, "%s/%s", root, "lf");
-  if (symlink("f", p) != 0) { printf("FAIL: symlink lf\n"); return 1; }
-  snprintf(p, sizeof p, "%s/%s", root, "ld");
-  if (symlink("d", p) != 0) { printf("FAIL: symlink ld\n"); return 1; }
+  const char* tmp = getenv("TMPDIR");
+  if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+  char root[path::kMax], p[path::kMax], want[path::kMax];
+  snprintf(root, sizeof root, "%s/pathtest.XXXXXX", tmp);
+  if (!mkdtemp(root)) {
+    perror("mkdtemp");
+    return 2;
+  }
+  auto at = [&](const char* rel, char* out) { snprintf(out, path::kMax, "%s%s", root, rel); };
+  at("/dir", p); mkdir(p, 0755);
+  at("/dir/sub", p); mkdir(p, 0755);
+  at("/dir/file", p); if (FILE* f = fopen(p, "w")) fclose(f);
+  at("/other", p); mkdir(p, 0755);
+  at("/link", p); symlink("dir", p);
+  path::set_root(root);
 
-  char host[4096];
+  // A path through directories: "." and ".." take back what they follow.
+  at("/dir/file", want);
+  expect("/dir/sub/../file", 0, want);
+  at("/dir", want);
+  expect("/dir/../dir", 0, want);
+  expect("/dir/sub/../../dir", 0, want);
+  // The guest's "/" is the root and a slash: resolve keeps it as root + "/".
+  snprintf(want, sizeof want, "%s/", root);
+  expect("/..", 0, want);
+  expect("/.", 0, want);
+
+  // What ".." follows must be a directory, as XNU's namei checks: a file is ENOTDIR,
+  // and a component that is not there is ENOENT, never skipped over.
+  expect("/dir/file/..", darwin::ENOTDIR_);
+  expect("/dir/file/.", darwin::ENOTDIR_);
+  expect("/dir/file/.", darwin::ENOTDIR_, nullptr, false);
+  expect("/missing/../dir", darwin::ENOENT_);
+
+  // A symbolic link is resolved first: ".." is the target's.
+  at("/dir/file", want);
+  expect("/link/../dir/file", 0, want);
+
+  // Relative paths start from the working directory, which is a directory too.
+  if (path::chdir("/dir")) {
+    fprintf(stderr, "FAIL chdir /dir\n");
+    ++failures;
+  } else {
+    at("/dir/file", want);
+    expect("sub/../file", 0, want);
+    snprintf(want, sizeof want, "%s/", root);
+    expect("..", 0, want);
+  }
+
   // A file with a trailing slash is not a directory, and the lookup says so.
-  check(resolve_open("f/", true, host) == ENOTDIR, "open f/ is ENOTDIR", host);
-  check(ends_with(host, "/f/"), "f/ keeps its slash", host);
+  path::chdir("/");
+  char* host = g_host;
+  check(resolve_open("dir/file/", true, host) == ENOTDIR, "open dir/file/ is ENOTDIR", host);
+  check(ends_with(host, "/dir/file/"), "dir/file/ keeps its slash", host);
   // So is a link to one: the slash makes the link the directory it names.
-  check(resolve_open("lf/", true, host) == ENOTDIR, "open lf/ is ENOTDIR", host);
-  check(ends_with(host, "/f/"), "lf/ resolves through the link", host);
+  at("/linkfile", p); symlink("dir/file", p);
+  check(resolve_open("linkfile/", true, host) == ENOTDIR, "open linkfile/ is ENOTDIR", host);
+  check(ends_with(host, "/dir/file/"), "linkfile/ resolves through the link", host);
   // A directory with a slash is one.
-  check(resolve_open("d/", true, host, O_RDONLY | O_DIRECTORY) == 0, "open d/ works", host);
+  check(resolve_open("dir/", true, host, O_RDONLY | O_DIRECTORY) == 0, "open dir/ works", host);
   // Without a slash nothing changes.
-  check(resolve_open("f", true, host) == 0, "open f works", host);
-  check(ends_with(host, "/f"), "f has no slash added", host);
+  check(resolve_open("dir/file", true, host) == 0, "open dir/file works", host);
+  check(ends_with(host, "/dir/file"), "dir/file has no slash added", host);
   // Many slashes are one.
-  check(resolve_open("d//", true, host, O_RDONLY | O_DIRECTORY) == 0, "open d// works", host);
-  check(ends_with(host, "/d/") && !ends_with(host, "//"), "d// has one slash", host);
+  check(resolve_open("dir//", true, host, O_RDONLY | O_DIRECTORY) == 0, "open dir// works", host);
+  check(ends_with(host, "/dir/") && !ends_with(host, "//"), "dir// has one slash", host);
   // The operations that do not follow a last link still see the slash: unlink(2) of
-  // "lf/" fails ENOTDIR, and the link stays.
+  // "linkfile/" fails ENOTDIR, and the link stays.
   {
-    int e = idroid::path::resolve("lf/", false, host);
-    if (e) check(false, "resolve lf/ without following", strerror(e));
+    int e = path::resolve("linkfile/", false, host);
+    if (e) check(false, "resolve linkfile/ without following", strerror(e));
     else {
       int r = unlink(host);
       bool notdir = r != 0 && errno == ENOTDIR;
-      check(notdir, "unlink lf/ is ENOTDIR", notdir ? "" : (r == 0 ? "unlinked" : strerror(errno)));
+      check(notdir, "unlink linkfile/ is ENOTDIR",
+            notdir ? "" : (r == 0 ? "unlinked" : strerror(errno)));
       struct stat st;
-      snprintf(p, sizeof p, "%s/%s", root, "lf");
+      at("/linkfile", p);
       check(lstat(p, &st) == 0, "the link is still there");
     }
   }
   // A new name with a slash can still be made: mkdir(2) makes the directory.
   {
-    int e = idroid::path::resolve("new/", false, host);
+    int e = path::resolve("new/", false, host);
     if (e) check(false, "resolve new/", strerror(e));
     else {
       check(ends_with(host, "/new/"), "new/ keeps its slash", host);
@@ -107,13 +179,25 @@ int main() {
   }
   // The root itself is already a slash.
   {
-    int e = idroid::path::resolve("/", true, host);
+    int e = path::resolve("/", true, host);
     check(e == 0 && ends_with(host, "/") && !ends_with(host, "//"), "the root has one slash",
           e ? strerror(e) : host);
   }
 
-  snprintf(p, sizeof p, "rm -rf %s", root);
-  if (system(p) != 0) printf("note: could not remove %s\n", root);
-  printf(g_failures ? "FAILED\n" : "done\n");
-  return g_failures != 0;
+  // Clean up.
+  at("/dir/file", p); unlink(p);
+  at("/linkfile", p); unlink(p);
+  at("/link", p); unlink(p);
+  at("/new", p); rmdir(p);
+  at("/dir/sub", p); rmdir(p);
+  at("/dir", p); rmdir(p);
+  at("/other", p); rmdir(p);
+  rmdir(root);
+
+  if (failures) {
+    fprintf(stderr, "pathtest: %d failed\n", failures);
+    return 1;
+  }
+  printf("pathtest: all ok\n");
+  return 0;
 }
