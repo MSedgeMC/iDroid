@@ -49,8 +49,9 @@ public final class SetupActivity extends Activity {
     private ScrollView scroll;
     private Button back, next;
 
-    /** The GPU's answer, once asked (it takes a few seconds). */
+    /** The GPU's answer, once asked (it takes a few seconds), and the device it was asked for: a watch's can differ. */
     private static Gpu.Probe gpu;
+    private static Device gpuFor;
     private static boolean probing;
 
     // The firmware step's moving parts, updated in place while a download runs.
@@ -223,6 +224,11 @@ public final class SetupActivity extends Activity {
             boolean onlySpace = missing == null && kernel;
             if (onlySpace) button(body, getString(R.string.retry), v -> render());
             else text(body, getString(R.string.device_unsupported), 16, RED);
+            // A download given up on may be what takes the room: it can go from here, as the
+            // firmware's step, which this one keeps the user from, would let it.
+            if (onlySpace && !DownloadService.running() && !Kernel.hasFirmware(this)
+                    && FirmwareDownload.have(this) > 0)
+                button(body, getString(R.string.firmware_cancel), v -> cancelDownload());
         }
         next.setEnabled(ok);
     }
@@ -230,6 +236,7 @@ public final class SetupActivity extends Activity {
     private void gpu() {
         title.setText(words(getText(R.string.gpu_title)));
         text(body, getString(R.string.gpu_body), 16, WHITE);
+        if (gpuFor != Device.current(this) && !probing) gpu = null;
         if (gpu == null) {
             ProgressBar spinner = new ProgressBar(this);
             spinner.setIndeterminateTintList(ColorStateList.valueOf(GREEN));
@@ -239,10 +246,12 @@ public final class SetupActivity extends Activity {
             if (!probing) {
                 probing = true;
                 final android.content.Context app = getApplicationContext();
+                final Device asked = Device.current(this);
                 new Thread(() -> {
                     Gpu.Probe p = Gpu.probe(app);
                     main.post(() -> {
                         gpu = p;
+                        gpuFor = asked;
                         probing = false;
                         if (step == Step.GPU && !isFinishing()) render();
                     });
@@ -250,8 +259,19 @@ public final class SetupActivity extends Activity {
             }
             return;
         }
-        int what = gpu == Gpu.Probe.YES ? R.string.gpu_ok : gpu == Gpu.Probe.NO_HOST ? R.string.gpu_no_host : R.string.gpu_refused;
-        item(R.string.gpu_title, getString(what), gpu == Gpu.Probe.YES ? GREEN : AMBER);
+        int what = gpu == Gpu.Probe.YES ? R.string.gpu_ok : gpu == Gpu.Probe.APPS ? R.string.gpu_apps
+                : gpu == Gpu.Probe.NO_HOST ? R.string.gpu_no_host : R.string.gpu_refused;
+        item(R.string.gpu_title, getString(what), gpu == Gpu.Probe.YES || gpu == Gpu.Probe.APPS ? GREEN : AMBER);
+        if (gpu != Gpu.Probe.YES && gpu != Gpu.Probe.APPS) {
+            String detail = Gpu.probeDetail(this, gpu);
+            text(body, detail, 14, GREY);
+            Button copy = button(body, getString(R.string.gpu_copy), null);
+            copy.setOnClickListener(v -> {
+                getSystemService(ClipboardManager.class).setPrimaryClip(
+                        ClipData.newPlainText(getString(R.string.gpu_title), detail));
+                copy.setText(R.string.phantom_copied);
+            });
+        }
     }
 
     private void background() {
@@ -415,12 +435,14 @@ public final class SetupActivity extends Activity {
 
         if (running) {
             button(body, getString(R.string.firmware_pause), v -> DownloadService.pause(this));
-        } else if (!Setup.storageOk(this)) {
+            return;
+        }
+        boolean started = FirmwareDownload.have(this) > 0;
+        if (!Setup.storageOk(this)) {
             text(body, getString(R.string.device_storage_low, Setup.bytes(Setup.freeStorage(this)),
                     Setup.bytes(Setup.storageNeeded(this))), 15, RED);
             button(body, getString(R.string.retry), v -> render());
         } else {
-            boolean started = FirmwareDownload.have(this) > 0;
             button(body, getString(started ? R.string.firmware_resume : R.string.firmware_download), v -> {
                 if (Build.VERSION.SDK_INT >= 33
                         && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
@@ -430,6 +452,24 @@ public final class SetupActivity extends Activity {
                 main.postDelayed(this::render, 100);
             });
         }
+        // Whatever the room: where it is too little, this is what frees it.
+        if (started) button(body, getString(R.string.firmware_cancel), v -> cancelDownload());
+    }
+
+    /**
+     * Gives up a paused or failed download: what has come so far is deleted, once the user says
+     * so, and the download starts from nothing next time. Not while it runs: pause it first.
+     */
+    private void cancelDownload() {
+        new android.app.AlertDialog.Builder(this)
+                .setTitle(getString(R.string.firmware_cancel))
+                .setMessage(getString(R.string.firmware_cancel_detail, Setup.bytes(FirmwareDownload.have(this))))
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.firmware_cancel_confirm, (dialog, which) -> {
+                    if (!DownloadService.running()) FirmwareDownload.delete(this);
+                    render();
+                })
+                .show();
     }
 
     @Override
