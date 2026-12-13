@@ -95,7 +95,6 @@ if [ "$TARGET" = local ] && [ ! -x build/host/signtest ]; then
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/iotest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
-  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/iotest.cpp kernel/bsd_io.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/iotest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/framehinttest ]; then
