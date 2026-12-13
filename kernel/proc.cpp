@@ -3,6 +3,7 @@
 #include "proc.h"
 
 #include "battery.h"
+#include "fileport.h"
 #include "gpu.h"
 #include "hostlink.h"
 #include "identity.h"
@@ -56,8 +57,12 @@ pid_t fork_guest() {
   hostlink::volume_before_fork();
   torch::before_fork();
   hostlink::torch_before_fork();
+  fileport::before_fork();
+  trap::necp_before_fork();
   pid_t child = ::fork();
   const int saved_errno = errno;
+  trap::necp_after_fork();
+  fileport::after_fork(child == 0);
   hostlink::torch_after_fork(child == 0);
   torch::after_fork(child == 0);
   hostlink::volume_after_fork(child == 0);
@@ -91,6 +96,7 @@ struct Proc {
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
   uint32_t child_exited;          // nonzero when a child exited (for lock-free SIGCHLD autoreap)
   char container[512];            // sandbox data container path, if containerized
+  char pending_container[512];    // issued to this pid, not inherited on fork or spawn
 };
 
 struct Table {
@@ -241,7 +247,7 @@ int linux_signal_to_darwin(int sig) {
 }
 
 namespace {
-const char* const kSlotNames[8] = {"personas", "fileports", "audit"};
+const char* const kSlotNames[8] = {"personas", "audit"};
 }
 
 void* shared_slot(const char* name, size_t size) {
@@ -259,7 +265,6 @@ void init_first(int32_t pid) {
   g->next_pid = pid + 1;
   g->mem_level = 80;  // until the first pressure look, as this level always answered
   shared_slot("personas", 32 * 1024);
-  shared_slot("fileports", 64 * 1024);
   shared_slot("audit", 16 * 1024);
   Proc& p = g->procs[0];
   p.used = true;
@@ -609,10 +614,14 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     uint64_t attr = desc[1];
     fa = desc[3];
     pa = desc[5];
-    if (desc[6] >= 8 && desc[7]) {
+    if (desc[6] >= 8 && desc[7] && !identity::mac()) {
       // _posix_spawn_mac_policy_extensions: {alloc, count, {policy name[128], data, length}...}.
       // Data for the "Sandbox" policy is sandbox_spawnattrs_t: container length at +0x0c and
       // null-terminated container path at +0x50 (_sandbox_spawnattrs_setcontainer).
+      // On macOS, Seatbelt profiles live as .sb files compiled in user space (secinitd /
+      // libsandbox) rather than built-in kernel profiles applied at exec; skipping
+      // sandbox_spawnattrs_t lets secinitd + user containermanagerd assign the user's
+      // container and apply App Sandbox after exec.
       const uint8_t* mx = reinterpret_cast<const uint8_t*>(desc[7]);
       int32_t count;
       memcpy(&count, mx + 4, 4);
@@ -835,6 +844,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     iokit::reset_after_fork();
     trap::reset_sync_after_fork();
     guest_signals_on_fork(current_thread());
+    trap::necp_reset(trap::NecpReset::Spawn);
   }
   // File actions: applied in order, then, for CLOEXEC_DEFAULT, the descriptors they did
   // not name are closed (POSIX_SPAWN_CLOEXEC_DEFAULT, 0x4000).
@@ -848,6 +858,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     guest_signals_set_mask(current_thread(), sigmask);
   }
   if (setexec) note_exec();
+  trap::necp_reset(trap::NecpReset::Exec);
   exec_image(gpath, argv, envp);
 }
 
@@ -916,6 +927,7 @@ trap::Sys fork() {
     th->reply_port = 0;
     guest_signals_on_fork(th);
   }
+  trap::necp_reset(trap::NecpReset::Fork);
   return trap::Sys::ok(static_cast<uint64_t>(pid), 1);
 }
 
@@ -940,6 +952,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   iokit::reset_after_fork();
   trap::reset_sync_after_fork();
   note_exec();
+  trap::necp_reset(trap::NecpReset::Exec);
   exec_image(path_copy, argv, envp);
 }
 
@@ -985,6 +998,21 @@ void set_container(int32_t pid, const char* path) {
   if (!p) return;
   if (path && path[0]) snprintf(p->container, sizeof p->container, "%s", path);
   else p->container[0] = 0;
+}
+
+void issue_container(int32_t pid, const char* path) {
+  if (pid <= 0 || path[0] != '/' || strlen(path) >= sizeof(Proc::pending_container)) return;
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (p) snprintf(p->pending_container, sizeof p->pending_container, "%s", path);
+}
+
+void consume_container(const char* path) {
+  shm::Hold h(g->lock);
+  Proc& p = self();
+  if (!p.pending_container[0] || strcmp(path, p.pending_container)) return;
+  snprintf(p.container, sizeof p.container, "%s", p.pending_container);
+  p.pending_container[0] = 0;
 }
 
 bool container_of_pid(int32_t pid, char* out, size_t cap) {
