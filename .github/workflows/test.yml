@@ -179,6 +179,7 @@ jobs:
             build/host/iokittest
             build/host/iosurfacetest
             build/host/threadinfotest
+            build/host/vulkanadapttest
           if-no-files-found: error
 
   scripts:
