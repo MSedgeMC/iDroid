@@ -18,10 +18,15 @@
 
 #include "../../kernel/path.h"
 #include "../../kernel/spawn_file_actions.h"
+#include "../../kernel/trap.h"
 
 namespace idroid {
 uint32_t g_log_mask = 0;
 void logf(const char*, ...) {}
+namespace trap {
+void net_fd_closed(int) {}
+void necp_duplicated(int, int, bool, bool) {}
+}  // namespace trap
 }  // namespace idroid
 
 namespace {

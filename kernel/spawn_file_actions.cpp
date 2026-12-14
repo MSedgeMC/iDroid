@@ -11,6 +11,7 @@
 #include "darwin.h"
 #include "log.h"
 #include "path.h"
+#include "trap.h"
 
 namespace idroid::spawn {
 namespace {
@@ -85,7 +86,10 @@ void apply_file_actions(const void* actions, bool cloexec_default, int log_fd) {
         case kDup2: {
           int nfd;
           memcpy(&nfd, act + 8, 4);
-          dup2(fd, nfd);
+          if (dup2(fd, nfd) >= 0 && fd != nfd) {
+            trap::net_fd_closed(nfd);
+            trap::necp_duplicated(fd, nfd);
+          }
           break;
         }
         case kInherit: {
