@@ -755,8 +755,18 @@ bool layout_at(Props& p, uint64_t row_align) {
         default: p.bytes_per_element = 4; bytes_known = false;
       }
     }
+    uint64_t extent = 0;
     if (!layout_rows(p.width, p.height, p.element_width, p.element_height, p.bytes_per_element,
-                     row_align, bytes_known, p.offset, p.bytes_per_row, p.alloc_size, backed)) return false;
+                     row_align, bytes_known, p.offset, p.bytes_per_row, p.alloc_size, extent)) {
+      // A creator whose alloc_size is no larger than the full rows cannot have counted
+      // IOSurfaceOffset in it: MobileSafari's L008 masks give exactly the rows and a
+      // non-zero offset. Judge that size against the rows alone and back the offset after
+      // it (alloc_size grows to hold both below).
+      if (!p.offset || p.alloc_size > extent) return false;
+      if (!layout_rows(p.width, p.height, p.element_width, p.element_height, p.bytes_per_element,
+                       row_align, bytes_known, 0, p.bytes_per_row, p.alloc_size, extent)) return false;
+    }
+    backed = extent;
     if (p.offset > (1ull << 31) || backed > (1ull << 31) - p.offset) return false;
     backed += p.offset;
   }

@@ -466,6 +466,26 @@ int main() {
     check(iosurface::layout(p), "plane base=0 with non-zero offset accepted");
   }
   {
+    // L008 masks MobileSafari asks for (952x2048, 1170x2053, 1170x1871 in ikernel.log): a row
+    // stride rounded to 64 bytes, an alloc_size of exactly the rows, and a non-zero
+    // IOSurfaceOffset the creator did not count in it. The offset is backed on top.
+    for (uint64_t align : {64ull, 256ull}) {
+      gpu::g_rows = align;
+      iosurface::Props p{};
+      p.width = 952;
+      p.height = 2048;
+      p.pixel_format = 0x4c303038;  // 'L008'
+      p.bytes_per_row = 960;
+      p.bytes_per_element = 1;
+      p.offset = 0x40;
+      p.alloc_size = 960ull * 2048;
+      check(iosurface::layout(p), "952x2048 L008 rows-sized alloc with IOSurfaceOffset accepted");
+      check(p.offset == 0x40 && p.alloc_size == vm::round_up(960ull * 2048 + 0x40),
+            "952x2048 L008 backs the offset as well");
+    }
+    gpu::g_rows = 64;
+  }
+  {
     // Single-plane surface with extended pixels (non-zero IOSurfaceOffset).
     iosurface::Props p{};
     p.width = 640;
