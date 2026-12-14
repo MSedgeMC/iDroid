@@ -35,7 +35,7 @@ if [ -x "$CXX" ]; then
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/xattrtest.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/xattrtest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
-    tests/host/keventtest.cpp kernel/kevent.cpp kernel/shm.cpp -o build/host/keventtest
+    tests/host/keventtest.cpp kernel/kevent.cpp kernel/shm.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/keventtest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,-z,separate-code \
     tests/host/fileporttest.cpp kernel/fileport.cpp kernel/ipc.cpp kernel/shm.cpp kernel/log.cpp -o build/host/fileporttest
@@ -93,7 +93,7 @@ fi
 # keventtest includes the kernel headers (an aarch64 context): it builds only on arm64.
 if [ "$TARGET" = local ] && [ ! -x build/host/keventtest ] && [ "$(uname -m)" = aarch64 ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
-    tests/host/keventtest.cpp kernel/kevent.cpp kernel/shm.cpp -o build/host/keventtest
+    tests/host/keventtest.cpp kernel/kevent.cpp kernel/shm.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/keventtest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/msgtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
