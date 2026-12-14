@@ -52,13 +52,15 @@ uint64_t absolute_time() {
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return static_cast<uint64_t>(ts.tv_sec) * 1000000000 + static_cast<uint64_t>(ts.tv_nsec);
 }
+uint64_t host_frequency() { return 1000000000; }  // ns of absolute_time are the ticks
 }  // namespace commpage
 
 namespace ipc {
 void set_ready_hook(uint32_t, void (*)(uint64_t), uint64_t) {}
+void set_ready_batch_hook(void (*)(const uint64_t*, int)) {}
 void clear_ready_hook(uint32_t) {}
 bool peek(uint32_t, uint32_t*, uint32_t*) { return false; }
-uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*) { return 0; }
+uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*) { return 0; }
 }  // namespace ipc
 
 namespace proc {
