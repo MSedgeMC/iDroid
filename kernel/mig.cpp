@@ -513,13 +513,18 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
       memcpy(out, raw, n * 4);
       return n;
     }
-    case 22: {  // TASK_VM_INFO (osfmk/mach/task_info.h, 93 words / 372 bytes, pack(4))
+    case 22: {  // TASK_VM_INFO (osfmk/mach/task_info.h, rev7: 94 words / 376 bytes, pack(4))
+      // XNU answers the highest revision the caller asked for, up to the whole struct, and
+      // refuses a count below rev0 (osfmk/kern/task.c, task_info). A caller that checks the
+      // count it got back - libSystem's os_proc_available_memory does - sees a short reply as
+      // a failed one.
+      if (cap < 37) return 0;
       int32_t pid = ipc::pid_of_task(task);
       int32_t hpid = (pid > 0 && pid != proc::self_pid()) ? proc::host_pid_of(pid) : 0;
       uint64_t vsize = 0, rss = 0, rss_peak = 0;
       read_task_mem(hpid, &vsize, &rss, &rss_peak);
       uint64_t remaining = limit_bytes_remaining_for_rss(rss);
-      uint8_t raw[372] = {};
+      uint8_t raw[376] = {};
       auto put64 = [&](size_t off, uint64_t val) { memcpy(raw + off, &val, 8); };
       auto put32 = [&](size_t off, uint32_t val) { memcpy(raw + off, &val, 4); };
       put64(0, vsize);            // virtual_size
@@ -534,7 +539,9 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
       put64(160, vm::guest_hi()); // max_address
       put64(168, rss_peak);       // ledger_phys_footprint_peak
       put64(336, remaining);      // limit_bytes_remaining
-      uint32_t n = cap < 93 ? cap : 93;
+      // decompressions (344), ledger_swapins (352) and the rev7 ledger totals (360, 368)
+      // stay zero: nothing here counts them.
+      uint32_t n = cap < 94 ? cap : 94;
       memcpy(out, raw, n * 4);
       return n;
     }
