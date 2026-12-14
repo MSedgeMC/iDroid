@@ -18,6 +18,9 @@
 #include "../../kernel/shm.h"
 
 namespace idroid {
+namespace commpage {
+uint64_t host_frequency() { return 1000000000; }
+}  // namespace commpage
 void logf(const char* fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
