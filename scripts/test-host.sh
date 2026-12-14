@@ -168,6 +168,15 @@ if [ "$TARGET" = local ] && [ ! -x build/host/workqtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -fno-stack-protector -static \
     tests/host/workqtest.cpp kernel/entry.S $sources -o build/host/workqtest
 fi
+# Closing a kqueue gives its knotes back: the whole kernel is linked, as for workqtest.
+if [ "$TARGET" = local ] && [ ! -x build/host/kqclosetest ]; then
+  sources=
+  for src in kernel/*.cpp; do
+    [ "$src" = kernel/main.cpp ] || sources="$sources $src"
+  done
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -fno-stack-protector -static \
+    tests/host/kqclosetest.cpp kernel/entry.S $sources -o build/host/kqclosetest
+fi
 [ "$1" = build ] && exit 0
 if [ "$TARGET" = local ]; then
   . scripts/device.sh
@@ -197,6 +206,7 @@ if [ "$TARGET" = local ]; then
   build/host/aiotest
   build/host/shareabletest
   build/host/threadinfotest
+  build/host/kqclosetest
   build/host/workqtest
   exec build/host/locktest
 fi

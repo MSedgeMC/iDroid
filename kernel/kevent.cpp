@@ -1651,15 +1651,17 @@ int fd_closed(int fd) {
   // A later socket may reuse this kqueue's fd. Don't signal the socket or
   // close it in a forked child. -1 is reserved for workloops and workqueues.
   int queue = kq_from_fd(fd);
-  if (queue >= 0) g_kqs[queue].fd = -2;
+  if (queue >= 0) {
+    g_kqs[queue].fd = -2;
+    // XNU kqueue_close: every knote on the queue goes with it, whatever its filter. A
+    // user event, timer, process or mach port watch has no descriptor of its own to
+    // close, so the loop below would never see it, and its slot would stay taken.
+    while (g_kqs[queue].knote_head) drop(g_kqs[queue].knote_head - 1);
+  }
   set_sock_connecting(fd, false);
   forget_socket(fd);
   for (int i = 0; i < g_knote_end; ++i) {
     auto& k = g_knotes[i];
-    if (queue >= 0 && k.used && k.kq == queue && k.edge_fd >= 0) {
-      drop(i);
-      continue;
-    }
     if (!k.used || k.dying || k.kev.ident != uint64_t(fd)) continue;
     if (k.kev.filter != EVFILT_READ && k.kev.filter != EVFILT_WRITE && k.kev.filter != EVFILT_SOCK) continue;
     if (k.busy) {
