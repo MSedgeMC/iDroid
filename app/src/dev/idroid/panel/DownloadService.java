@@ -9,13 +9,16 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ServiceInfo;
 import android.graphics.drawable.Icon;
 import android.net.wifi.WifiManager;
+import android.os.Build;
 import android.os.Handler;
 import android.net.Uri;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.util.Log;
 
 /**
  * The firmware's download (FirmwareDownload) and then its install (FirmwareInstall), in the
@@ -32,15 +35,17 @@ public final class DownloadService extends Service {
     private static volatile boolean localRun;
     private static volatile boolean cancelled;
     static boolean localRunning() { return localRun; }
+    // Started from the guide on screen, so a plain start is allowed; the service then puts itself
+    // in the foreground, and a phone that refuses that leaves no foreground owed (see onStartCommand).
     static void startLocal(Context c, Uri uri) {
-        c.startForegroundService(new Intent(c, DownloadService.class).setAction(START).setData(uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+        c.startService(new Intent(c, DownloadService.class).setAction(START).setData(uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
     }
     private final Handler main = new Handler(Looper.getMainLooper());
     private PowerManager.WakeLock wake;
     private WifiManager.WifiLock wifi;
 
     static void start(Context c) {
-        c.startForegroundService(new Intent(c, DownloadService.class).setAction(START));
+        c.startService(new Intent(c, DownloadService.class).setAction(START));
     }
 
     static void pause(Context c) {
@@ -65,12 +70,24 @@ public final class DownloadService extends Service {
             else stopSelf();
             return START_NOT_STICKY;
         }
-        startForeground(NOTIFICATION, notification());
+        final Uri local = intent == null ? null : intent.getData();
+        // The first foreground notification is built before the install worker starts.
+        if (running == null) localRun = local != null;
+        try {
+            // Name the manifest's type: some Android 17 phones take a foreground service started
+            // without one as of type "none" and refuse it (InvalidForegroundServiceTypeException).
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+                startForeground(NOTIFICATION, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+            else
+                startForeground(NOTIFICATION, notification());
+        } catch (RuntimeException e) {
+            // Refused all the same: rather than the app ending, the work goes on as a plain
+            // service, so best with iDroid open.
+            Log.w("iDroid", "firmware download: not let into the foreground", e);
+        }
         if (running != null) return START_NOT_STICKY;
         final FirmwareDownload d = new FirmwareDownload(this);
         running = d;
-        final Uri local = intent == null ? null : intent.getData();
-        localRun = local != null;
         cancelled = false;
         wake = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "iDroid:download");
         wake.acquire();
@@ -97,6 +114,8 @@ public final class DownloadService extends Service {
                     if (wake.isHeld()) wake.release();
                     if (wifi.isHeld()) wifi.release();
                     stopForeground(STOP_FOREGROUND_REMOVE);
+                    // Refused the foreground, the progress was a plain notification: remove it too.
+                    getSystemService(NotificationManager.class).cancel(NOTIFICATION);
                     stopSelf();
                 });
             }
@@ -125,9 +144,10 @@ public final class DownloadService extends Service {
         if (install) {
             FirmwareInstall.Status i = FirmwareInstall.status;
             permille = (int) (i.done * 1000 / FirmwareInstall.total());
-            text = SetupActivity.installStep(this) + " · " + permille / 10 + " %";
-            if (i.rate > 0)
-                text += " · " + getString(R.string.time_left, Setup.duration(this, (long) ((FirmwareInstall.total() - i.done) / i.rate)));
+            text = SetupActivity.installStep(this) + " · " + permille / 10 + " % · " + FirmwareInstall.progressDetail(this);
+        } else if (localRun) {
+            permille = 0;
+            text = getString(R.string.local_install);
         } else {
             permille = (int) (s.done * 1000 / FirmwareDownload.total(this));
             text = getString(R.string.firmware_progress, Setup.bytes(s.done), Setup.bytes(FirmwareDownload.total(this)));
@@ -142,7 +162,7 @@ public final class DownloadService extends Service {
                 new Intent(this, DownloadService.class).setAction(PAUSE), PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder b = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.ic_launcher_monochrome)
-                .setContentTitle(Device.current(this).words(getString(install ? R.string.notification_title_install : R.string.notification_title)))
+                .setContentTitle(Device.current(this).words(getString(install || localRun ? R.string.notification_title_install : R.string.notification_title)))
                 .setContentText(text)
                 .setProgress(1000, permille, false)
                 .setOngoing(true)
@@ -151,7 +171,7 @@ public final class DownloadService extends Service {
         if (!install || localRun)
             b.addAction(new Notification.Action.Builder(
                     Icon.createWithResource(this, R.drawable.ic_launcher_monochrome),
-                    getString(R.string.firmware_pause), pause).build());
+                    getString(localRun ? R.string.local_cancel : R.string.firmware_pause), pause).build());
         return b.build();
     }
 
