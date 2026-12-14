@@ -79,6 +79,9 @@ mig::Kobj kobject_of(uint32_t, uint64_t*) { return mig::Kobj::kNone; }
 uint32_t kobject_port(mig::Kobj, uint64_t) { return 0; }
 void processor_set_counts(uint32_t& tasks, uint32_t& threads) { tasks = 1; threads = 1; }
 bool port_space_basic_info(int, uint32_t& table_size, uint32_t& inuse) { table_size = 0; inuse = 0; return false; }
+int exception_set(int, uint32_t, uint32_t, int32_t, int32_t) { return 4; }
+int exception_get(int, uint32_t, uint32_t*, uint32_t*, int32_t*, int32_t*, uint32_t*) { return 4; }
+int exception_swap(int, uint32_t, uint32_t, int32_t, int32_t, uint32_t*, uint32_t*, int32_t*, int32_t*, uint32_t*) { return 4; }
 }  // namespace ipc
 
 namespace proc {
