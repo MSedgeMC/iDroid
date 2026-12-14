@@ -5,10 +5,11 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <linux/tcp.h>
 #include <net/if.h>
-#include <netinet/tcp.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/socket.h>
@@ -18,6 +19,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -27,11 +29,15 @@
 #include <string_view>
 #include <vector>
 
+#include "commpage.h"
 #include "darwin.h"
 #include "gen/trap_names.inc"
+#include "identity.h"
 #include "kevent.h"
 #include "log.h"
+#include "proc.h"
 #include "torch.h"
+#include "wifi.h"
 #include "memobj.h"
 #include "path.h"
 #include "shm.h"
@@ -42,6 +48,8 @@ namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::trap {
 bool net_lo_reconnect(int fd);
+bool net_ctl_fd(int fd);
+Sys net_ctl_write(int fd, const void* buf, size_t len);
 namespace {
 using namespace idroid::gen;
 namespace d = idroid::darwin;
@@ -75,10 +83,31 @@ Sys open_route_socket(int type) {
   return Sys::ok(fd);
 }
 
-// Tracks inert PF_SYSTEM control socketpairs so blocking sends cannot hang if their
-// unread peer buffer fills.
+// Tracks PF_SYSTEM control socketpairs: inert controls use non-blocking sends so their
+// unread peer buffer never stalls, while com.apple.network.statistics (id 2) answers
+// Darwin ntstat queries on the peer end.
 constexpr int kInertBits = 1024;
+constexpr uint32_t kNstatCtlId = 2;
 std::atomic<uint64_t> g_inert_ctl[kInertBits / 64];
+
+struct NstatWatch {
+  uint32_t provider = 0;
+  uint64_t filter = 0;
+  int32_t target_pid = 0;
+};
+
+struct CtlSocket {
+  int fd = -1;
+  int peer = -1;
+  uint32_t ctl_id = 0;
+  std::vector<NstatWatch> watches;
+  std::vector<uint64_t> announced;
+  std::vector<uint64_t> removed;
+};
+
+std::mutex g_ctl_lock;
+std::vector<CtlSocket> g_ctl_sockets;
+std::atomic<bool> g_has_nstat{false};
 
 void set_inert_ctl(int fd, bool v) {
   if (fd < 0 || fd >= kInertBits) return;
@@ -92,6 +121,447 @@ bool is_inert_ctl(int fd) {
          (g_inert_ctl[fd >> 6].load(std::memory_order_relaxed) & (1ull << (fd & 63))) != 0;
 }
 
+void ctl_register(int fd, int peer) {
+  std::lock_guard<std::mutex> lock(g_ctl_lock);
+  for (auto& s : g_ctl_sockets) {
+    if (s.fd == fd) {
+      if (s.peer >= 0 && s.peer != peer) close(s.peer);
+      s = CtlSocket{fd, peer, 0, {}, {}, {}};
+      return;
+    }
+  }
+  g_ctl_sockets.push_back(CtlSocket{fd, peer, 0, {}, {}, {}});
+}
+
+void ctl_connect(int fd, uint32_t ctl_id) {
+  std::lock_guard<std::mutex> lock(g_ctl_lock);
+  for (auto& s : g_ctl_sockets) {
+    if (s.fd == fd) {
+      s.ctl_id = ctl_id;
+      if (ctl_id == kNstatCtlId) {
+        int buf = 512 * 1024;
+        setsockopt(s.fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof buf);
+        setsockopt(s.peer, SOL_SOCKET, SO_SNDBUF, &buf, sizeof buf);
+        g_has_nstat.store(true, std::memory_order_release);
+      }
+      return;
+    }
+  }
+}
+
+void ctl_close(int fd) {
+  std::lock_guard<std::mutex> lock(g_ctl_lock);
+  for (size_t i = 0; i < g_ctl_sockets.size(); ++i) {
+    if (g_ctl_sockets[i].fd == fd) {
+      if (g_ctl_sockets[i].peer >= 0) close(g_ctl_sockets[i].peer);
+      g_ctl_sockets.erase(g_ctl_sockets.begin() + i);
+      break;
+    }
+  }
+  bool any = false;
+  for (const auto& s : g_ctl_sockets)
+    if (s.ctl_id == kNstatCtlId) { any = true; break; }
+  g_has_nstat.store(any, std::memory_order_release);
+}
+
+// Darwin ntstat wire protocol layouts and message identifiers, from XNU bsd/net/ntstat.h.
+// TcpDesc::tail_pad[32] is locally inferred padding to cover fields added to
+// nstat_tcp_descriptor in macOS 27 (xnu-13432) so NetworkStatistics.framework accepts the record.
+namespace ntstat {
+
+struct Hdr {
+  uint64_t context;
+  uint32_t type;
+  uint16_t length;
+  uint16_t flags;
+};
+static_assert(sizeof(Hdr) == 16);
+
+struct Counts {
+  uint64_t rxpackets, rxbytes, txpackets, txbytes;
+  uint64_t cell_rxbytes, cell_txbytes, wifi_rxbytes, wifi_txbytes, wired_rxbytes, wired_txbytes;
+  uint32_t rxdup, rxooo, txretrans, conn_att, conn_succ, min_rtt, avg_rtt, var_rtt;
+};
+static_assert(sizeof(Counts) == 112);
+
+struct ActivityBitmap {
+  uint64_t start;
+  uint64_t bitmap[2];
+};
+static_assert(sizeof(ActivityBitmap) == 24);
+
+struct TrafficStats {
+  uint64_t rxpackets, rxbytes, txpackets, txbytes;
+  ActivityBitmap bitmap;
+};
+static_assert(sizeof(TrafficStats) == 56);
+
+struct DetailedCounts {
+  TrafficStats media[7];  // total, cell, wifi_infra, wifi_non_infra, wired, bt, alt
+  uint64_t rxdup, rxooo, txretrans;
+  uint32_t min_rtt, avg_rtt, var_rtt, xtra_flags;
+  uint8_t xtra_uuid[16];
+};
+static_assert(sizeof(DetailedCounts) == 448);
+
+struct TcpDesc {
+  uint64_t upid, eupid, start_timestamp, timestamp, rx_transfer_size, tx_transfer_size;
+  ActivityBitmap activity_bitmap;
+  uint32_t ifindex, state;
+  uint32_t sndbufsize, sndbufused, rcvbufsize, rcvbufused;
+  uint32_t txunacked, txwindow, txcwindow, traffic_class, traffic_mgt_flags;
+  uint32_t pid, epid;
+  uint8_t local[28];
+  uint8_t remote[28];
+  char cc_algo[16];
+  char pname[64];
+  uint8_t uuid[16], euuid[16], vuuid[16], fuuid[16];
+  uint32_t persona_id, uid, connstatus, ifnet_properties;
+  uint8_t fallback_mode, reserved[3];
+  uint8_t tail_pad[32];  // accommodate newer Darwin nstat_tcp_descriptor trailing fields
+};
+static_assert(sizeof(TcpDesc) == 376);
+
+struct UdpDesc {
+  uint64_t upid, eupid, start_timestamp, timestamp;
+  ActivityBitmap activity_bitmap;
+  uint8_t local[28];
+  uint8_t remote[28];
+  uint32_t ifindex;
+  uint32_t rcvbufsize, rcvbufused, traffic_class;
+  uint32_t pid;
+  char pname[64];
+  uint32_t epid;
+  uint8_t uuid[16], euuid[16], vuuid[16], fuuid[16];
+  uint32_t persona_id, uid, ifnet_properties;
+  uint8_t fallback_mode, reserved[3];
+};
+static_assert(sizeof(UdpDesc) == 280);
+
+struct MsgAdded {
+  Hdr hdr;
+  uint64_t srcref;
+  uint32_t provider;
+  uint8_t reserved[4];
+};
+static_assert(sizeof(MsgAdded) == 32);
+
+struct MsgRemoved {
+  Hdr hdr;
+  uint64_t srcref;
+};
+static_assert(sizeof(MsgRemoved) == 24);
+
+struct MsgCounts {
+  Hdr hdr;
+  uint64_t srcref;
+  uint64_t event_flags;
+  Counts counts;
+};
+static_assert(sizeof(MsgCounts) == 144);
+
+struct MsgDescHdr {
+  Hdr hdr;
+  uint64_t srcref;
+  uint64_t event_flags;
+  uint32_t provider;
+  uint8_t reserved[4];
+};
+static_assert(sizeof(MsgDescHdr) == 40);
+
+struct MsgUpdateHdr {
+  Hdr hdr;
+  uint64_t srcref;
+  uint64_t event_flags;
+  Counts counts;
+  uint32_t provider;
+  uint8_t reserved[4];
+};
+static_assert(sizeof(MsgUpdateHdr) == 152);
+
+struct MsgDetailsHdr {
+  Hdr hdr;
+  uint64_t srcref;
+  uint64_t event_flags;
+  DetailedCounts counts;
+  uint32_t provider;
+  uint8_t reserved[4];
+};
+static_assert(sizeof(MsgDetailsHdr) == 488);
+
+constexpr uint32_t kWifiNonLocal = 0x00000008u | 0x00001000u | 0x00010000u;  // WIFI | NON_LOCAL | WIFI_INFRA
+constexpr uint64_t kSrcRefAll = ~0ull;
+
+uint64_t make_srcref(uint32_t provider, int32_t pid) {
+  return (static_cast<uint64_t>(provider) << 32) | static_cast<uint32_t>(pid);
+}
+
+void send_pkt(int peer, const void* data, size_t len) {
+  if (peer >= 0 && len > 0) send(peer, data, len, MSG_DONTWAIT | MSG_NOSIGNAL);
+}
+
+void send_success(int peer, uint64_t ctx) {
+  Hdr h{ctx, 0 /*NSTAT_MSG_TYPE_SUCCESS*/, sizeof(Hdr), 0};
+  send_pkt(peer, &h, sizeof h);
+}
+
+void fill_counts(Counts& c, uint64_t rxb, uint64_t txb, uint64_t rxp, uint64_t txp) {
+  c = {};
+  c.rxpackets = rxp;
+  c.rxbytes = rxb;
+  c.txpackets = txp;
+  c.txbytes = txb;
+  c.wifi_rxbytes = rxb;
+  c.wifi_txbytes = txb;
+}
+
+void fill_detailed(DetailedCounts& d, uint64_t rxb, uint64_t txb, uint64_t rxp, uint64_t txp) {
+  d = {};
+  auto set = [&](TrafficStats& ts) {
+    ts.rxpackets = rxp;
+    ts.rxbytes = rxb;
+    ts.txpackets = txp;
+    ts.txbytes = txb;
+  };
+  set(d.media[0]);  // ms_total
+  set(d.media[2]);  // ms_wifi_infra
+}
+
+void fill_sockaddr_in(uint8_t (&dst)[28], uint32_t ip_be, uint16_t port_be) {
+  memset(dst, 0, sizeof dst);
+  dst[0] = 16;
+  dst[1] = 2;  // AF_INET
+  memcpy(dst + 2, &port_be, 2);
+  memcpy(dst + 4, &ip_be, 4);
+}
+
+void fill_tcp_desc(TcpDesc& d, const proc::NetSnapshot& s) {
+  d = {};
+  uint64_t now = commpage::absolute_time();
+  d.upid = static_cast<uint64_t>(s.pid);
+  d.eupid = d.upid;
+  d.start_timestamp = proc::start_abstime_of(s.pid);
+  d.timestamp = now;
+  d.ifindex = kInterfaceIndex;
+  d.state = 0;  // unspecified aggregate state
+  d.pid = static_cast<uint32_t>(s.pid);
+  d.epid = d.pid;
+  // Per-process aggregates have no single endpoint; report unspecified AF_INET addresses.
+  fill_sockaddr_in(d.local, 0, 0);
+  fill_sockaddr_in(d.remote, 0, 0);
+  snprintf(d.pname, sizeof d.pname, "%s", s.comm);
+  d.uid = s.uid;
+  d.ifnet_properties = kWifiNonLocal;
+}
+
+void fill_udp_desc(UdpDesc& d, const proc::NetSnapshot& s) {
+  d = {};
+  uint64_t now = commpage::absolute_time();
+  d.upid = static_cast<uint64_t>(s.pid);
+  d.eupid = d.upid;
+  d.start_timestamp = proc::start_abstime_of(s.pid);
+  d.timestamp = now;
+  fill_sockaddr_in(d.local, 0, 0);
+  fill_sockaddr_in(d.remote, 0, 0);
+  d.ifindex = kInterfaceIndex;
+  d.pid = static_cast<uint32_t>(s.pid);
+  snprintf(d.pname, sizeof d.pname, "%s", s.comm);
+  d.epid = d.pid;
+  d.uid = s.uid;
+  d.ifnet_properties = kWifiNonLocal;
+}
+
+bool is_announced(const CtlSocket& s, uint64_t ref) {
+  return std::find(s.announced.begin(), s.announced.end(), ref) != s.announced.end();
+}
+
+bool is_removed(const CtlSocket& s, uint64_t ref) {
+  return std::find(s.removed.begin(), s.removed.end(), ref) != s.removed.end();
+}
+
+void ensure_announced(CtlSocket& s, uint32_t provider, uint64_t filter, uint64_t ref) {
+  if (is_announced(s, ref)) return;
+  s.announced.push_back(ref);
+  if (filter & 0x0000000000100000ull /*NSTAT_FILTER_SUPPRESS_SRC_ADDED*/) return;
+  MsgAdded msg{};
+  msg.hdr = {0, 10001 /*NSTAT_MSG_TYPE_SRC_ADDED*/, sizeof msg, 0};
+  msg.srcref = ref;
+  msg.provider = provider;
+  send_pkt(s.peer, &msg, sizeof msg);
+}
+
+void emit_source(int peer, uint32_t reply_type, uint64_t ctx, uint32_t provider,
+                 const proc::NetSnapshot& sn) {
+  bool tcp = (provider == 2);
+  uint64_t rxb = tcp ? sn.tcp_rx_bytes : sn.udp_rx_bytes;
+  uint64_t txb = tcp ? sn.tcp_tx_bytes : sn.udp_tx_bytes;
+  uint64_t rxp = tcp ? sn.tcp_rx_packets : sn.udp_rx_packets;
+  uint64_t txp = tcp ? sn.tcp_tx_packets : sn.udp_tx_packets;
+  uint64_t ref = make_srcref(provider, sn.pid);
+
+  if (reply_type == 10004 /*SRC_COUNTS*/) {
+    MsgCounts msg{};
+    msg.hdr = {ctx, 10004, sizeof msg, 0};
+    msg.srcref = ref;
+    fill_counts(msg.counts, rxb, txb, rxp, txp);
+    send_pkt(peer, &msg, sizeof msg);
+    return;
+  }
+  uint8_t buf[sizeof(MsgDetailsHdr) + sizeof(TcpDesc)] = {};
+  size_t hsz = 0;
+  if (reply_type == 10003 /*SRC_DESC*/) {
+    MsgDescHdr h{};
+    h.srcref = ref;
+    h.provider = provider;
+    hsz = sizeof h;
+    memcpy(buf, &h, hsz);
+  } else if (reply_type == 10006 /*SRC_UPDATE*/) {
+    MsgUpdateHdr h{};
+    h.srcref = ref;
+    h.provider = provider;
+    fill_counts(h.counts, rxb, txb, rxp, txp);
+    hsz = sizeof h;
+    memcpy(buf, &h, hsz);
+  } else if (reply_type == 10008 /*SRC_DETAILS*/) {
+    MsgDetailsHdr h{};
+    h.srcref = ref;
+    h.provider = provider;
+    fill_detailed(h.counts, rxb, txb, rxp, txp);
+    hsz = sizeof h;
+    memcpy(buf, &h, hsz);
+  } else {
+    return;
+  }
+  size_t dsz = tcp ? sizeof(TcpDesc) : sizeof(UdpDesc);
+  if (tcp) {
+    TcpDesc td{};
+    fill_tcp_desc(td, sn);
+    memcpy(buf + hsz, &td, dsz);
+  } else {
+    UdpDesc ud{};
+    fill_udp_desc(ud, sn);
+    memcpy(buf + hsz, &ud, dsz);
+  }
+  Hdr hdr{ctx, reply_type, static_cast<uint16_t>(hsz + dsz), 0};
+  memcpy(buf, &hdr, sizeof hdr);
+  send_pkt(peer, buf, hsz + dsz);
+}
+
+void handle_message(CtlSocket& s, const uint8_t* data, size_t len) {
+  if (len < sizeof(Hdr)) return;
+  Hdr hdr{};
+  memcpy(&hdr, data, sizeof hdr);
+  const bool self_only = identity::ios() && proc::cred().euid != 0;
+  const int32_t self_pid = proc::self_pid();
+
+  auto snapshot_all = [&]() {
+    std::vector<proc::NetSnapshot> snaps(proc::kMaxProcs);
+    int n = proc::snapshot_net(snaps.data(), proc::kMaxProcs);
+    snaps.resize(n);
+    return snaps;
+  };
+
+  auto matches = [&](const NstatWatch& w, const proc::NetSnapshot& sn) {
+    if (self_only && sn.pid != self_pid) return false;
+    if (w.target_pid > 0 && sn.pid != w.target_pid) return false;
+    if (is_removed(s, make_srcref(w.provider, sn.pid))) return false;
+    if (w.provider == 2) return (sn.tcp_rx_bytes | sn.tcp_tx_bytes) != 0;
+    if (w.provider == 4) return (sn.udp_rx_bytes | sn.udp_tx_bytes) != 0;
+    return false;
+  };
+
+  switch (hdr.type) {
+    case 1002: {  // NSTAT_MSG_TYPE_ADD_ALL_SRCS
+      if (len < 36) break;
+      uint64_t filter = 0;
+      uint32_t provider = 0;
+      int32_t target_pid = 0;
+      memcpy(&filter, data + 16, 8);
+      memcpy(&provider, data + 32, 4);
+      if (len >= 40) memcpy(&target_pid, data + 36, 4);
+      if (provider == 2 || provider == 4) {
+        std::erase_if(s.removed, [provider](uint64_t ref) { return (ref >> 32) == provider; });
+        bool dup = false;
+        for (auto& w : s.watches) {
+          if (w.provider == provider) {
+            w.filter = filter;
+            w.target_pid = target_pid;
+            dup = true;
+            break;
+          }
+        }
+        if (!dup) s.watches.push_back(NstatWatch{provider, filter, target_pid});
+        auto snaps = snapshot_all();
+        for (const auto& sn : snaps) {
+          if (!matches(NstatWatch{provider, filter, target_pid}, sn)) continue;
+          uint64_t ref = make_srcref(provider, sn.pid);
+          ensure_announced(s, provider, filter, ref);
+        }
+      }
+      if (hdr.context) send_success(s.peer, hdr.context);
+      break;
+    }
+    case 1003: {  // NSTAT_MSG_TYPE_REM_SRC
+      if (len >= 24) {
+        uint64_t ref = 0;
+        memcpy(&ref, data + 16, 8);
+        std::erase(s.announced, ref);
+        if (!is_removed(s, ref)) s.removed.push_back(ref);
+        MsgRemoved rem{{0, 10002, sizeof rem, 0}, ref};
+        send_pkt(s.peer, &rem, sizeof rem);
+      }
+      if (hdr.context) send_success(s.peer, hdr.context);
+      break;
+    }
+    case 1004:  // NSTAT_MSG_TYPE_QUERY_SRC
+    case 1005:  // NSTAT_MSG_TYPE_GET_SRC_DESC
+    case 1007:  // NSTAT_MSG_TYPE_GET_UPDATE
+    case 1009: {  // NSTAT_MSG_TYPE_GET_DETAILS
+      if (len < 24) break;
+      uint64_t srcref = 0;
+      memcpy(&srcref, data + 16, 8);
+      uint32_t rtype = hdr.type == 1004 ? 10004 : hdr.type == 1005 ? 10003 : hdr.type == 1007 ? 10006 : 10008;
+      auto snaps = snapshot_all();
+      if (srcref == kSrcRefAll) {
+        for (const auto& w : s.watches) {
+          for (const auto& sn : snaps) {
+            if (!matches(w, sn)) continue;
+            uint64_t ref = make_srcref(w.provider, sn.pid);
+            ensure_announced(s, w.provider, w.filter, ref);
+            emit_source(s.peer, rtype, 0, w.provider, sn);
+          }
+        }
+        if (hdr.context) send_success(s.peer, hdr.context);
+      } else {
+        uint32_t prov = static_cast<uint32_t>(srcref >> 32);
+        int32_t pid = static_cast<int32_t>(srcref & 0xffffffffu);
+        bool sent_one = false;
+        if ((!self_only || pid == self_pid) && !is_removed(s, srcref)) {
+          for (const auto& sn : snaps) {
+            if (sn.pid == pid && (prov == 2 || prov == 4)) {
+              emit_source(s.peer, rtype, hdr.context, prov, sn);
+              sent_one = true;
+              break;
+            }
+          }
+        }
+        if (!sent_one && hdr.context) send_success(s.peer, hdr.context);
+      }
+      break;
+    }
+    case 1008: {  // NSTAT_MSG_TYPE_SUBSCRIBE_SYSINFO
+      if (hdr.context) send_success(s.peer, hdr.context);
+      break;
+    }
+    default:
+      if (hdr.context) send_success(s.peer, hdr.context);
+      break;
+  }
+}
+
+}  // namespace ntstat
+}  // namespace
+
 // Local datagram sockets. Darwin puts a datagram straight into its receiver's buffer: where
 // that is full, the send fails at once with ENOBUFS, blocking socket or not (the datagram is
 // dropped); Linux's blocks. launchd logs into the syslog socket it holds for logd before
@@ -100,10 +570,12 @@ bool is_inert_ctl(int fd) {
 bool local_dgram(int fd) {
   int v = 0;
   socklen_t n = sizeof v;
-  if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &v, &n) != 0 || v != AF_UNIX) return false;
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &v, &n) != 0 || v != SOCK_DGRAM) return false;
   n = sizeof v;
-  return getsockopt(fd, SOL_SOCKET, SO_TYPE, &v, &n) == 0 && v == SOCK_DGRAM;
+  return getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &v, &n) == 0 && v == AF_UNIX;
 }
+
+namespace {
 
 // A send's result: a full local datagram receiver is ENOBUFS (local_dgram()).
 Sys sent(bool dgram, long r) {
@@ -610,6 +1082,17 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
   }
   std::vector<uint8_t> control;
   if (!receive) {
+    if (net_ctl_fd(fd)) {
+      std::vector<uint8_t> flat;
+      for (int32_t i = 0; i < h.count; ++i) {
+        if (h.iov[i].iov_len > 65536 - flat.size()) return Sys::fail(d::EINVAL_);
+        uint64_t base = reinterpret_cast<uint64_t>(h.iov[i].iov_base);
+        if (h.iov[i].iov_len && !vm::range_in_guest(base, h.iov[i].iov_len)) return Sys::fail(d::EFAULT_);
+        const auto* p = static_cast<const uint8_t*>(h.iov[i].iov_base);
+        flat.insert(flat.end(), p, p + h.iov[i].iov_len);
+      }
+      return net_ctl_write(fd, flat.data(), flat.size());
+    }
     if (h.control && h.control_len) {
       if (int e = control_to_host(h.control, h.control_len, control)) return Sys::fail(e);
       msg.msg_control = control.empty() ? nullptr : control.data();
@@ -678,6 +1161,13 @@ Sys open_socket(int domain, int type, int protocol) {
   if (domain == 17) return open_route_socket(type);  // Darwin PF_ROUTE
   // PF_SYSTEM: configd needs an event socket even when no events arrive.
   if (domain == 32 && protocol == 1) {
+    if (wifi::enabled()) {
+      int fd = wifi::open_kev_socket();
+      if (fd >= 0) {
+        set_inert_ctl(fd, false);
+        return Sys::ok(fd);
+      }
+    }
     int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (fd >= 0) set_inert_ctl(fd, false);
     return host(fd);
@@ -690,6 +1180,7 @@ Sys open_socket(int domain, int type, int protocol) {
     close(pair[1]);
     if (keep < 0) { close(pair[0]); return Sys::fail(d::EMFILE_); }
     set_inert_ctl(pair[0], true);
+    ctl_register(pair[0], keep);
     return Sys::ok(pair[0]);
   }
   ILOG(kMissing, "socket domain %d type %d protocol %d (%s)", domain, type, protocol, g_exe_path);
@@ -752,6 +1243,136 @@ Sys connect_socket(int fd, Address& dst) {
   return result;
 }
 
+// XNU truncates a socket option to the caller's buffer, including a zero-length
+// request. Use copyout for both objects: neither pointer need be aligned or writable.
+template <typename T>
+Sys option_result(const uint64_t* a, const T& value) {
+  socklen_t n = 0;
+  if (a[3] && !copy_in(&n, a[4], sizeof n)) return Sys::fail(d::EFAULT_);
+  n = std::min<socklen_t>(n, sizeof value);
+  if ((n && !copy_out(a[3], &value, n)) || !copy_out(a[4], &n, sizeof n)) return Sys::fail(d::EFAULT_);
+  return Sys::ok();
+}
+
+// SO_NREAD counts the first datagram or all readable stream bytes. Like SO_NWRITE
+// it must leave both the data and any pending connection error in place.
+Sys queued_bytes(int fd, const uint64_t* a, bool read) {
+  int bytes = 0;
+  if (ioctl(fd, read ? FIONREAD : TIOCOUTQ, &bytes) < 0) {
+    // Linux refuses both queries on a TCP listener, whose byte queues are empty.
+    int error = errno, listening = 0;
+    socklen_t n = sizeof listening;
+    if (error != EINVAL || getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &n) || !listening)
+      return Sys::fail(d::err(error));
+    bytes = 0;
+  }
+  return option_result(a, bytes);
+}
+
+// Darwin sys/socket.h: SO_LINGER uses hundredths of a second, SO_LINGER_SEC
+// and Linux SO_LINGER use seconds. Round positive fractions up on Linux: zero
+// would turn a graceful close into a reset. XNU stores a signed 16-bit tick count.
+Sys socket_linger(int fd, const uint64_t* a, bool get, bool ticks) {
+  linger value{};
+  if (get) {
+    socklen_t n = sizeof value;
+    if (getsockopt(fd, SOL_SOCKET, SO_LINGER, &value, &n)) return Sys::fail(d::err(errno));
+    if (ticks) value.l_linger *= 100;
+    return option_result(a, value);
+  }
+  if (a[4] < sizeof value) return Sys::fail(d::EINVAL_);
+  if (!copy_in(&value, a[3], sizeof value)) return Sys::fail(d::EFAULT_);
+  if (value.l_linger < 0 || value.l_linger > (ticks ? INT16_MAX : INT16_MAX / 100))
+    return Sys::fail(d::err(EDOM));
+  if (ticks) value.l_linger = (value.l_linger + 99) / 100;
+  return host(setsockopt(fd, SOL_SOCKET, SO_LINGER, &value, sizeof value));
+}
+
+// Network.framework asks for both Darwin TCP_CONNECTION_INFO and TCP_INFO. They
+// describe the same connection, but even their first four bytes differ. Layouts:
+// XNU bsd/netinet/{tcp.h,tcp_private.h} (Darwin 27). Leave unavailable counters
+// zero. The private ABI packs 64-bit counters on four-byte boundaries.
+struct ConnectionInfo {
+  uint8_t state, send_scale, receive_scale, pad;
+  uint32_t options, flags, rto, mss, threshold, cwnd, send_window, queued, receive_window;
+  uint32_t last_rtt, srtt, rtt_var, fast_open;
+  uint64_t sent_packets, sent_bytes, resent_bytes, received_packets, received_bytes, reordered_bytes, resent_packets;
+};
+static_assert(sizeof(ConnectionInfo) == 112);
+
+#pragma pack(push, 4)
+struct TcpInfo {
+  uint8_t state, options, send_scale, receive_scale;
+  uint32_t flags, rto, send_mss, receive_mss, last_rtt, srtt, rtt_var, min_rtt;
+  uint32_t threshold, cwnd, receive_window, send_window, send_next, receive_next, last_interface, queued;
+  uint64_t sent_packets, sent_bytes, resent_bytes, unacked_bytes, received_packets, received_bytes;
+  uint8_t reserved[168];
+  uint64_t resent_packets;
+  uint8_t tail[132];
+};
+#pragma pack(pop)
+static_assert(offsetof(TcpInfo, sent_packets) == 68 && offsetof(TcpInfo, resent_packets) == 284);
+static_assert(sizeof(TcpInfo) == 424);
+
+// Linux include/net/tcp_states.h -> Darwin netinet/tcp_fsm.h.
+uint8_t tcp_state(uint8_t state) {
+  constexpr uint8_t states[] = {0, 4, 2, 3, 6, 9, 10, 0, 5, 8, 1, 7, 3};
+  return state < std::size(states) ? states[state] : 0;
+}
+
+Sys tcp_info_option(int fd, const uint64_t* a, bool public_info) {
+  // Linux appends fields to tcp_info. On older kernels the unreturned tail
+  // stays zero. The receive window is newer than some build hosts' headers.
+  tcp_info t{};
+  socklen_t len = sizeof t;
+  if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &t, &len)) return Sys::fail(d::err(errno));
+  auto ms = [](uint32_t us) { return us / 1000 + (us % 1000 != 0); };
+  auto bytes = [&](uint32_t segments) {
+    return static_cast<uint32_t>(std::min<uint64_t>(uint64_t{segments} * t.tcpi_snd_mss, UINT32_MAX));
+  };
+  TcpInfo info{};
+  info.state = tcp_state(t.tcpi_state);
+  info.options = t.tcpi_options & 0xf;  // timestamps, SACK, window scaling, ECN
+  info.send_scale = t.tcpi_snd_wscale;
+  info.receive_scale = t.tcpi_rcv_wscale;
+  info.flags = t.tcpi_ca_state == TCP_CA_Recovery || t.tcpi_ca_state == TCP_CA_Loss;
+  info.rto = ms(t.tcpi_rto);
+  info.send_mss = t.tcpi_snd_mss;
+  info.receive_mss = t.tcpi_rcv_mss;
+  info.srtt = ms(t.tcpi_rtt);
+  info.rtt_var = ms(t.tcpi_rttvar);
+  info.min_rtt = ms(t.tcpi_min_rtt);
+  info.threshold = bytes(t.tcpi_snd_ssthresh);
+  info.cwnd = bytes(t.tcpi_snd_cwnd);
+  auto windows = [&]<typename T>(const T& tcp) {
+    if constexpr (requires { tcp.tcpi_snd_wnd; }) info.send_window = tcp.tcpi_snd_wnd;
+    if constexpr (requires { tcp.tcpi_rcv_wnd; }) info.receive_window = tcp.tcpi_rcv_wnd;
+  };
+  windows(t);
+  int queued = 0;
+  if (info.state >= 4 && !ioctl(fd, TIOCOUTQ, &queued) && queued > 0) info.queued = queued;
+  if (info.queued > t.tcpi_notsent_bytes) info.unacked_bytes = info.queued - t.tcpi_notsent_bytes;
+  info.sent_packets = t.tcpi_data_segs_out;
+  info.sent_bytes = t.tcpi_bytes_sent;
+  info.resent_bytes = t.tcpi_bytes_retrans;
+  info.resent_packets = t.tcpi_total_retrans;
+  info.received_packets = t.tcpi_data_segs_in;
+  info.received_bytes = t.tcpi_bytes_received;
+  if (public_info) {
+    ConnectionInfo result{info.state, info.send_scale, info.receive_scale, 0,
+                          info.options, info.flags, info.rto, info.send_mss, info.threshold, info.cwnd,
+                          info.send_window, info.queued, info.receive_window, info.last_rtt, info.srtt,
+                          info.rtt_var, 0, info.sent_packets, info.sent_bytes, info.resent_bytes,
+                          info.received_packets, info.received_bytes, 0, info.resent_packets};
+    return option_result(a, result);
+  }
+  sockaddr_storage peer{};
+  len = sizeof peer;
+  if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &len))
+    info.last_interface = loopback(peer) ? 1 : kInterfaceIndex;
+  return option_result(a, info);
+}
+
 Sys socket_option(int fd, const uint64_t* a, bool get) {
   int level = a[1], opt = a[2];
   int domain;
@@ -780,42 +1401,150 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   }
   const bool out_if = get && level == IPPROTO_IP && opt == kIpOutIf;
   bool nosigpipe = false;
-  bool policy = false;  // advisory Darwin options: set is accepted, get answers 0
+  bool policy = false;       // advisory int Darwin options: set is accepted, get answers 0
+  bool uuid_policy = false;  // NECP / delegation uuid_t (16-byte) options
+  bool bytes_policy = false; // variable-length NECP attributes option
   bool is_timeval = false;
   if (level == 0xffff) {
+    // Darwin SOL_SOCKET option numbers (XNU bsd/sys/socket.h & bsd/sys/socket_private.h).
+    constexpr int kSoReuseAddr = 0x0004;
+    constexpr int kSoKeepAlive = 0x0008;
+    constexpr int kSoBroadcast = 0x0020;
+    constexpr int kSoLinger = 0x0080;
+    constexpr int kSoOobInline = 0x0100;
+    constexpr int kSoReusePort = 0x0200;
+    constexpr int kSoSndBuf = 0x1001;
+    constexpr int kSoRcvBuf = 0x1002;
+    constexpr int kSoSndLowat = 0x1003;
+    constexpr int kSoRcvLowat = 0x1004;
+    constexpr int kSoSndTimeo = 0x1005;
+    constexpr int kSoRcvTimeo = 0x1006;
+    constexpr int kSoError = 0x1007;
+    constexpr int kSoType = 0x1008;
+    constexpr int kSoNread = 0x1020;
+    constexpr int kSoNoSigPipe = 0x1022;
+    constexpr int kSoNoAddrErr = 0x1023;
+    constexpr int kSoNwrite = 0x1024;
+    constexpr int kSoLingerSec = 0x1080;
+    constexpr int kSoRestrictions = 0x1081;
+    constexpr int kSoTrafficClass = 0x1086;
+    constexpr int kSoRecvTrafficClass = 0x1087;
+    constexpr int kSoOpportunistic = 0x1102;
+    constexpr int kSoRecvAnyIf = 0x1104;
+    constexpr int kSoTrafficMgtBackground = 0x1105;
+    constexpr int kSoDelegated = 0x1107;
+    constexpr int kSoDelegatedUuid = 0x1108;
+    constexpr int kSoNecpAttributes = 0x1109;
+    constexpr int kSoNecpClientUuid = 0x1111;
+    constexpr int kSoExtBkIdle = 0x1114;
+    constexpr int kSoNetServiceType = 0x1116;
+    constexpr int kSoNetSvcMarkingLevel = 0x1119;
+    constexpr int kSoNecpListenUuid = 0x1120;
+    constexpr int kSoNoWakeFromSleep = 0x10000;
+    constexpr int kSoNoApnFallbk = 0x20000;
     level = SOL_SOCKET;
     switch (opt) {
-      case 4: opt = SO_REUSEADDR; break;
-      case 8: opt = SO_KEEPALIVE; break;
-      case 0x20: opt = SO_BROADCAST; break;
-      case 0x200: opt = SO_REUSEPORT; break;
-      case 0x1001: opt = SO_SNDBUF; break;
-      case 0x1002: opt = SO_RCVBUF; break;
-      case 0x1005: opt = SO_SNDTIMEO; is_timeval = true; break;
-      case 0x1006: opt = SO_RCVTIMEO; is_timeval = true; break;
-      case 0x1007: opt = SO_ERROR; break;
-      case 0x1008: opt = SO_TYPE; break;
-      case 0x1022:
+      case kSoReuseAddr: opt = SO_REUSEADDR; break;
+      case kSoKeepAlive: opt = SO_KEEPALIVE; break;
+      case kSoBroadcast: opt = SO_BROADCAST; break;
+      case kSoLinger: case kSoLingerSec: return socket_linger(fd, a, get, opt == kSoLinger);
+      case kSoOobInline: opt = SO_OOBINLINE; break;
+      case kSoReusePort: opt = SO_REUSEPORT; break;
+      case kSoSndBuf: opt = SO_SNDBUF; break;
+      case kSoRcvBuf: opt = SO_RCVBUF; break;
+      case kSoSndLowat: opt = SO_SNDLOWAT; break;
+      case kSoRcvLowat: opt = SO_RCVLOWAT; break;
+      case kSoSndTimeo: opt = SO_SNDTIMEO; is_timeval = true; break;
+      case kSoRcvTimeo: opt = SO_RCVTIMEO; is_timeval = true; break;
+      case kSoError: opt = SO_ERROR; break;
+      case kSoType: opt = SO_TYPE; break;
+      case kSoNread:
+      case kSoNwrite:
+        if (!get) return Sys::fail(d::ENOPROTOOPT_);
+        return queued_bytes(fd, a, opt == kSoNread);
+      case kSoNoSigPipe:
         if (!get) return Sys::ok();  // send uses MSG_NOSIGNAL
         nosigpipe = true;
         break;
-      // SO_RESTRICTIONS (interfaces a socket may not use) and SO_OPPORTUNISTIC (traffic
-      // that yields to others): Darwin's network policy, which the one interface here has
-      // nothing to apply to. lockdownd closes its listener where SO_RESTRICTIONS fails.
-      case 0x1081: case 0x1102:
+      case kSoNoAddrErr:
+      case kSoRestrictions:
+      case kSoTrafficClass:
+      case kSoRecvTrafficClass:
+      case kSoOpportunistic:
+      case kSoRecvAnyIf:
+      case kSoTrafficMgtBackground:
+      case kSoDelegated:
+      case kSoExtBkIdle:
+      case kSoNetServiceType:
+      case kSoNetSvcMarkingLevel:
+      case kSoNoWakeFromSleep:
+      case kSoNoApnFallbk:
         if (!get) return Sys::ok();
         policy = true;
+        break;
+      case kSoDelegatedUuid:
+      case kSoNecpClientUuid:
+      case kSoNecpListenUuid:
+        uuid_policy = true;
+        break;
+      case kSoNecpAttributes:
+        bytes_policy = true;
         break;
       default: return Sys::fail(d::ENOPROTOOPT_);
     }
   } else if (level == IPPROTO_IP && opt == 3) {
     opt = IP_TOS;
-  } else if (level == IPPROTO_TCP && opt == 1) {
-    opt = TCP_NODELAY;
+  } else if (level == IPPROTO_TCP) {
+    if (opt == 1) opt = TCP_NODELAY;
+    else if (opt == 0x106 || opt == 0x200 || opt == 0x201) {
+      int type;
+      socklen_t size = sizeof type;
+      if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size)) return Sys::fail(d::err(errno));
+      if (type != SOCK_STREAM) return Sys::fail(d::EINVAL_);
+      if (opt != 0x201) {
+        if (!get) return Sys::fail(d::ENOPROTOOPT_);
+        return tcp_info_option(fd, a, opt == 0x106);
+      }
+      // TCP_NOTSENT_LOWAT is in bytes on both hosts. Darwin rejects a negative threshold.
+      int value;
+      if (!get) {
+        if (a[4] < sizeof value) return Sys::fail(d::EINVAL_);
+        if (!copy_in(&value, a[3], sizeof value)) return Sys::fail(d::EFAULT_);
+        if (value < 0) return Sys::fail(d::EINVAL_);
+        return host(setsockopt(fd, level, TCP_NOTSENT_LOWAT, &value, sizeof value));
+      }
+      size = sizeof value;
+      if (getsockopt(fd, level, TCP_NOTSENT_LOWAT, &value, &size)) return Sys::fail(d::err(errno));
+      return option_result(a, value);
+    } else return Sys::fail(d::ENOPROTOOPT_);
   } else if (level == IPPROTO_IPV6 && opt == 27) {
     opt = IPV6_V6ONLY;
   } else if (!out_if) {
     return Sys::fail(d::ENOPROTOOPT_);
+  }
+  if (uuid_policy) {
+    constexpr socklen_t kUuidSize = 16;
+    if (!get) {
+      if (a[4] != kUuidSize) return Sys::fail(d::EINVAL_);
+      if (!vm::range_in_guest(a[3], kUuidSize)) return Sys::fail(d::EFAULT_);
+      return Sys::ok();
+    }
+    if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
+    auto* len = gp<socklen_t>(a[4]);
+    if (*len < kUuidSize) return Sys::fail(d::EINVAL_);
+    if (!vm::range_in_guest(a[3], kUuidSize)) return Sys::fail(d::EFAULT_);
+    memset(gp<void>(a[3]), 0, kUuidSize);
+    *len = kUuidSize;
+    return Sys::ok();
+  }
+  if (bytes_policy) {
+    if (!get) {
+      if (a[4] && !vm::range_in_guest(a[3], a[4])) return Sys::fail(d::EFAULT_);
+      return Sys::ok();
+    }
+    if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
+    *gp<socklen_t>(a[4]) = 0;
+    return Sys::ok();
   }
   // Darwin arm64 struct timeval has 32-bit tv_usec + 4-byte padding; Linux uses 64-bit tv_usec.
   struct DarwinTimeval { int64_t sec; int32_t usec; int32_t pad; };
@@ -893,6 +1622,7 @@ struct NecpState {
   size_t nflows = 0;
   bool signalled = false;
   bool up = false;
+  uint32_t source = 0;  // the IPv4 source address the clients last heard of
   NecpClient client[4096];
   NecpFlow flow[16384];
   std::span<NecpClient> clients() { return {client, nclients.load()}; }
@@ -975,12 +1705,17 @@ void stop_unused_route_watch() {
 }
 
 void refresh_route() {
-  bool up = net_ipv4_route();
+  const uint32_t source = net_ipv4_source();
+  const bool up = source != 0;
   for (auto& desc : g_necp) {
     auto& state = *desc.state;
     shm::Hold hold(state.lock);
-    if (up == state.up) continue;
+    // A VPN can take the default path without it going down: the route stays up
+    // while its source address changes. Compare that too, so clients re-evaluate
+    // their flows instead of keeping the old path.
+    if (up == state.up && source == state.source) continue;
     state.up = up;
+    state.source = source;
     for (auto& c : state.clients()) c.read = false;
     state.sync(desc.fds.front().number);
   }
@@ -1140,8 +1875,8 @@ Sys necp_action(const uint64_t* a) {
   state.sync(fd);
   return result;
 }
-// Minimal RFC 1035 IPv4 A-record resolver against /etc/resolv.conf for plain Linux hosts
-// (where Android's /dev/socket/dnsproxyd does not exist and static glibc NSS is unavailable).
+// Minimal RFC 1035 IPv4 A-record fallback for an unreachable Android resolver socket
+// or a plain Linux host without that socket and without static glibc NSS.
 void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t cap, size_t* len) {
   // A fully qualified name can have a final dot after its 253 characters.
   if (name_len && name[name_len - 1] == '.') --name_len;
@@ -1196,31 +1931,27 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
       ++nservers;
     }
   };
-  // The app publishes the default network's DNS servers (NetworkLink): on Android the
-  // resolver socket above is not connectable from an app UID, and there is no
-  // /etc/resolv.conf, so these are the only usable servers on phones. The companion
-  // app change withholds this file's servers while Private DNS is active on the
-  // default network, so strict Private DNS never falls back to plaintext UDP here.
-  {
-    char pathbuf[path::kMax + 32];
-    snprintf(pathbuf, sizeof pathbuf, "%s/../network-dns", path::root());
-    if (FILE* f = fopen(pathbuf, "r")) {
-      char line[128];
+  // An empty app-published list also carries policy (offline or Private DNS).
+  // Only a standalone root without the app's file uses /etc/resolv.conf.
+  char dns_path[path::kMax + 32];
+  snprintf(dns_path, sizeof dns_path, "%s/../network-dns", path::root());
+  if (FILE* f = fopen(dns_path, "r")) {
+    char line[128];
+    while (nservers < 4 && fgets(line, sizeof line, f)) {
+      char ip[96];
+      if (sscanf(line, " %95s", ip) == 1) add_server(ip);
+    }
+    fclose(f);
+  } else if (errno == ENOENT) {
+    if (FILE* f = fopen("/etc/resolv.conf", "r")) {
+      char line[256];
       while (nservers < 4 && fgets(line, sizeof line, f)) {
         char ip[96];
-        if (sscanf(line, " %95s", ip) == 1) add_server(ip);
+        if (sscanf(line, " nameserver %95s", ip) != 1) continue;
+        add_server(ip);
       }
       fclose(f);
     }
-  }
-  if (FILE* f = fopen("/etc/resolv.conf", "r")) {
-    char line[256];
-    while (nservers < 4 && fgets(line, sizeof line, f)) {
-      char ip[96];
-      if (sscanf(line, " nameserver %95s", ip) != 1) continue;
-      add_server(ip);
-    }
-    fclose(f);
   }
   if (nservers == 0) return;
 
@@ -1334,6 +2065,18 @@ bool net_route_fd(int fd) {
          !memcmp(&local, &peer, len);
 }
 
+// write and writev are sends too. Keep the whole vector in one datagram and
+// leave the descriptor's blocking mode alone for reads and other holders.
+Sys net_dgram_write(int fd, iovec* iov, int count) {
+  msghdr msg{};
+  msg.msg_iov = iov;
+  msg.msg_iovlen = count;
+  constexpr int flags = MSG_DONTWAIT | MSG_NOSIGNAL;
+  long r = sendmsg(fd, &msg, flags);
+  if (r < 0 && net_lo_reconnect(fd)) r = sendmsg(fd, &msg, flags);
+  return sent(true, r);
+}
+
 // A network-v4 file can outlive its publisher, e.g. a standalone guest
 // running against the app root. Check even when inotify is available.
 void necp_route_tick() {
@@ -1359,8 +2102,31 @@ void necp_route_event() {
   }
 }
 
+bool net_ctl_fd(int fd) {
+  if (!g_has_nstat.load(std::memory_order_acquire) || fd < 0) return false;
+  std::lock_guard<std::mutex> lock(g_ctl_lock);
+  for (const auto& s : g_ctl_sockets)
+    if (s.fd == fd && s.ctl_id == kNstatCtlId) return true;
+  return false;
+}
+
+Sys net_ctl_write(int fd, const void* buf, size_t len) {
+  if (len > 65536) return Sys::fail(d::EINVAL_);
+  if (!buf && len) return Sys::fail(d::EFAULT_);
+  std::lock_guard<std::mutex> lock(g_ctl_lock);
+  for (auto& s : g_ctl_sockets) {
+    if (s.fd == fd && s.ctl_id == kNstatCtlId) {
+      ntstat::handle_message(s, static_cast<const uint8_t*>(buf), len);
+      return Sys::ok(len);
+    }
+  }
+  return Sys::fail(d::EBADF_);
+}
+
 void net_fd_closed(int fd) {
   set_inert_ctl(fd, false);
+  ctl_close(fd);
+  wifi::on_fd_closed(fd);
   if (!g_has_necp) return;
   std::lock_guard<std::mutex> lock(g_necp_lock);
   if (fd == g_route_source) {
@@ -1398,12 +2164,21 @@ int necp_clofork(int fd, int flags) {
   return 0;
 }
 
-void necp_before_fork() { g_necp_lock.lock(); }
-void necp_after_fork() { g_necp_lock.unlock(); }
+void necp_before_fork() { g_necp_lock.lock(); g_ctl_lock.lock(); }
+void necp_after_fork() { g_ctl_lock.unlock(); g_necp_lock.unlock(); }
 
 // XNU necp_open sets FP_CLOFORK and FP_CLOEXEC. A plain duplicate clears
 // both. Apply CLOFORK before spawn file actions, CLOEXEC after them.
 void necp_reset(NecpReset how) {
+  {
+    std::lock_guard<std::mutex> lock(g_ctl_lock);
+    if (how == NecpReset::Exec || how == NecpReset::Fork) {
+      for (const auto& s : g_ctl_sockets)
+        if (s.peer >= 0) close(s.peer);
+      g_ctl_sockets.clear();
+      g_has_nstat.store(false, std::memory_order_release);
+    }
+  }
   if (!g_has_necp) return;
   std::lock_guard<std::mutex> lock(g_necp_lock);
   if (g_route_source >= 0) close(g_route_source);
@@ -1580,9 +2355,14 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
     case B_bind: case B_connect: case B_connect_nocancel: {
       Address addr;
       int e = addr.read(a[1], a[2], n == B_bind);
-      if (e == d::EAFNOSUPPORT_ && n != B_bind && gp<uint8_t>(a[1])[1] == 32)
+      if (e == d::EAFNOSUPPORT_ && n != B_bind && gp<uint8_t>(a[1])[1] == 32) {
+        if (a[2] >= 8 && vm::range_in_guest(a[1], 8)) {
+          uint32_t ctl_id = 0;
+          memcpy(&ctl_id, gp<uint8_t>(a[1]) + 4, 4);
+          ctl_connect(fd, ctl_id);
+        }
         *out = Sys::ok();  // PF_SYSTEM control socket
-      else if (e) *out = Sys::fail(e);
+      } else if (e) *out = Sys::fail(e);
       else {
         bool done = false;
         if ((e = lo_route(fd, addr, n == B_bind, &done))) *out = Sys::fail(e);
@@ -1617,6 +2397,12 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_sendto: case B_sendto_nocancel: {
+      if (net_ctl_fd(fd)) {
+        if (a[2] > 65536) { *out = Sys::fail(d::EINVAL_); return true; }
+        if (a[2] && !vm::range_in_guest(a[1], a[2])) { *out = Sys::fail(d::EFAULT_); return true; }
+        *out = net_ctl_write(fd, gp<void>(a[1]), a[2]);
+        return true;
+      }
       if (torch::is_inherited_writable(fd)) {
         *out = Sys::fail(d::EPERM_);
         return true;
