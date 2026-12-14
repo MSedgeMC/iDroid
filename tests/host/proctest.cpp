@@ -58,6 +58,15 @@ void before_fork() {}
 void after_fork(bool) {}
 }
 
+namespace fileport {
+void before_fork() {}
+void after_fork(bool) {}
+}
+
+namespace path {
+void fork_child() {}
+}
+
 namespace threads {
 void reset_after_fork() {}
 }
@@ -80,6 +89,9 @@ void reset_after_fork() {}
 
 namespace trap {
 void reset_sync_after_fork() {}
+void necp_before_fork() {}
+void necp_after_fork() {}
+void necp_reset(NecpReset) {}
 }
 
 }  // namespace idroid
