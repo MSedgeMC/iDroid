@@ -46,6 +46,16 @@ namespace darwin {
 int err(int linux_errno) { return linux_errno; }
 }
 
+namespace commpage {
+uint64_t absolute_time() { return 0; }
+uint64_t host_frequency() { return 1; }
+}
+
+namespace wifi {
+void before_fork() {}
+void after_fork(bool) {}
+}
+
 namespace ipc {
 int task_create_for_spawn(int32_t, int) { return 0; }
 void become_task(int) {}
@@ -88,6 +98,7 @@ void reset_after_fork() {}
 }
 
 namespace trap {
+bool entitlement(const char*, const char*, char*, size_t) { return false; }
 void reset_sync_after_fork() {}
 void necp_before_fork() {}
 void necp_after_fork() {}

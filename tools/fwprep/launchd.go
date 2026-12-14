@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v15\n"
+const launchdPruneVersion = "p1-2-v16\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -121,7 +121,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.biomed",
 	"com.apple.contextstored",
 	"com.apple.coreduetd",
-	"com.apple.duetexpertd",
 	"com.apple.suggestd",
 	"com.apple.siriknowledged",
 	"com.apple.modelcatalogd",
@@ -214,7 +213,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.bluetoothuserd",
 	"com.apple.wifip2pd",
 	"com.apple.MobileInternetSharing",
-	"com.apple.mobileassetd",
 	"com.apple.analyticsd",
 	"com.apple.privacyaccountingd",
 	"com.apple.batteryintelligenced",
@@ -298,6 +296,12 @@ var launchdDisabledLabels = []string{
 //	com.apple.jetpackassetd: the App Store's. It looks up com.apple.xpc.amsaccountsd as it
 //	opens, and with these disabled the lookup fails ("No such process") and the store shows
 //	only that it cannot connect (issue #804). They start only when asked for.
+//	com.apple.duetexpertd: Settings' and the Lock Screen's wallpaper gallery (Add New
+//	Wallpaper) is the poster suggestions it serves: with the daemon gone the gallery waits on
+//	its spinner for good (issue #847).
+//	com.apple.mobileassetd: duetexpertd has it make the data vault of its
+//	DuetExpertCenterAsset first (MAEnsureDataVault), and aborts when that fails: without
+//	mobileassetd duetexpertd ends on a breakpoint each time it starts.
 var launchdReenabledLabels = []string{
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
@@ -319,6 +323,8 @@ var launchdReenabledLabels = []string{
 	"com.apple.appstored",
 	"com.apple.itunesstored",
 	"com.apple.jetpackassetd",
+	"com.apple.duetexpertd",
+	"com.apple.mobileassetd",
 }
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
@@ -561,6 +567,7 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) {
 // GuestFiles installs the bundled daemons in /usr/libexec before launchd starts.
 const installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist"
 const dnsJobKey = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
+const locationJobKey = "/System/Library/LaunchDaemons/dev.idroid.location.plist"
 const mdnsJobKey = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
 
 func installerJob() map[string]any {
@@ -570,6 +577,17 @@ func installerJob() map[string]any {
 		"UserName":         "root",
 		"RunAtLoad":        true,
 		"KeepAlive":        true,
+		"ProcessType":      "Background",
+	}
+}
+
+func locationJob() map[string]any {
+	return map[string]any{
+		"Label":            "dev.idroid.location",
+		"ProgramArguments": []any{"/usr/libexec/idroid-location"},
+		"UserName":         "root",
+		"RunAtLoad":        true,
+		"KeepAlive":        map[string]any{"SuccessfulExit": false},
 		"ProcessType":      "Background",
 	}
 }
@@ -641,6 +659,18 @@ func ownJobs(root string, lds map[string]any) bool {
 		services[service] = true
 		changed = true
 	}
+	// The location daemon (guest/location), where the app has put it there: it runs from the
+	// start and is started again unless it ended by itself (an iOS without the interface it
+	// uses).
+	_, err = os.Stat(filepath.Join(root, "usr/libexec/idroid-location"))
+	if err == nil {
+		job := locationJob()
+		changed = changed || !reflect.DeepEqual(lds[locationJobKey], job)
+		lds[locationJobKey] = job
+	} else if os.IsNotExist(err) && lds[locationJobKey] != nil {
+		delete(lds, locationJobKey)
+		changed = true
+	}
 	return changed
 }
 
@@ -652,8 +682,9 @@ func jobCmd(args []string) error {
 		usage()
 	}
 	// macOS has its own offline launchd pruning (pruneMacLaunchd) and no iOS guest daemons,
-	// so `fwprep job` refreshes macOS launchd pruning, shared-cache patches, and the
-	// login background and password hint for older roots.
+	// so `fwprep job` refreshes macOS launchd pruning, shared-cache patches, the DNS bridge
+	// job (after cache repairs, which may re-prune launchd from .orig), and the login
+	// background and password hint for older roots.
 	if isMac(*root) {
 		if err := refreshMacLaunchd(*root); err != nil {
 			return err
@@ -661,23 +692,50 @@ func jobCmd(args []string) error {
 		if err := refreshMacCachePatches(*root); err != nil {
 			return err
 		}
+		if err := ensureMacDNSJob(*root); err != nil {
+			return err
+		}
 		if err := preferMacLoginJPEG(*root); err != nil {
 			return err
 		}
-		return refreshMacLoginHint(*root)
+		if err := refreshMacLoginHint(*root); err != nil {
+			return err
+		}
+		return refreshMacDefaultWallpaper(*root)
 	}
 	// A root prepared by an older fwprep gets this one's daemon lists without a firmware
 	// install. The disabled overrides first, then the cache, which is made again from .orig
 	// with iDroid's jobs in it and stamped only once written (pruneLaunchdCache does nothing
 	// where the stamp is this version): a step that fails leaves the next run to finish it.
+	if err := stageSystemApps(*root); err != nil {
+		return err
+	}
 	if err := disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root)); err != nil {
 		return err
 	}
 	if err := pruneLaunchdCache(*root); err != nil {
 		return err
 	}
-	if err := refreshWatchCachePatches(*root); err != nil {
+	if err := refreshCachePatches(*root); err != nil {
 		return err
 	}
-	return ensureOwnJobs(*root)
+	if err := refreshSoftPacga(*root, pacgaByCore); err != nil {
+		return err
+	}
+	if !isWatch(*root) {
+		// Wi-Fi registration can retry next boot. A damaged preferences
+		// file must not prevent DNS registration or the CPU overlay refresh.
+		if err := syncWifiService(*root, true); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot refresh Wi-Fi service: %v\n", err)
+		}
+	}
+	if err := ensureOwnJobs(*root); err != nil {
+		return err
+	}
+	if err := saveCPUOverlay(filepath.Join(*root, "private/preboot/Cryptexes/OS", iosCacheDir)); err != nil {
+		return err
+	}
+	// The app runs this before every boot.
+	clearSetAside(*root)
+	return nil
 }
