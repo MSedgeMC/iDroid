@@ -77,6 +77,11 @@ namespace shm {
 bool wait(std::atomic<uint32_t>*, uint32_t, int64_t) { return false; }
 }  // namespace shm
 
+namespace trap {
+void necp_route_event() {}
+void necp_route_tick() {}
+}  // namespace trap
+
 namespace threads {
 void kevent_request(bool) {}
 void workloop_request(uint64_t, int32_t) {}
