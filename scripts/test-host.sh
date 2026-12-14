@@ -27,7 +27,7 @@ if [ -x "$CXX" ]; then
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/pathtest.cpp kernel/path.cpp kernel/darwin.cpp -o build/host/pathtest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
-    -Ikernel tests/host/localsock.cpp kernel/bsd_net.cpp kernel/path.cpp kernel/darwin.cpp \
+    -Ikernel tests/host/localsock.cpp kernel/bsd_net.cpp kernel/path.cpp kernel/darwin.cpp kernel/shm.cpp \
     -o build/host/localsock
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/fdtest.cpp kernel/bsd_fd.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/fdtest

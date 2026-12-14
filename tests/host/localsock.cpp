@@ -34,13 +34,26 @@ void logf(const char* fmt, ...) {
   va_end(ap);
   fputc(10, stderr);
 }
+[[noreturn]] void fatal(const char* fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  vfprintf(stderr, fmt, ap);
+  va_end(ap);
+  abort();
+}
 namespace memobj {
 bool prepare_write(uint64_t, uint64_t) { return false; }
 }
 namespace kevent {
+bool watch_network(int) { return false; }
+void socket_waiting(int) {}
+void socket_ready(int) {}
 void socket_connecting(int) {}
 void fd_replaced(int) {}
 }  // namespace kevent
+namespace trap {
+bool net_ipv4_route() { return false; }
+}  // namespace trap
 // bsd_net.cpp asks torch whether a socket fd is a writable /dev/idroid-torch descriptor, to
 // refuse SCM_RIGHTS of its opener-scoped write access (kernel/torch.cpp). This test is not of
 // torch, and no /dev/idroid-torch is opened here, so neither answer ever matches.
