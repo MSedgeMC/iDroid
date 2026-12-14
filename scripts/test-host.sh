@@ -202,7 +202,7 @@ if [ "$TARGET" = local ]; then
   build/host/workqtest
   exec build/host/locktest
 fi
-adb push -q build/host/locktest build/host/pathtest build/host/fdtest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/torchtest build/host/machotest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/signtest build/host/proctest build/host/framehinttest build/host/iosurfacetest build/host/fileporttest build/host/plainformtest /data/local/tmp/idroid/ >/dev/null build/host/sensorstest build/host/wifitest build/host/regiontest build/host/commpagetest build/host/aiotest build/host/shareabletest build/host/threadinfotest
+adb push -q build/host/locktest build/host/pathtest build/host/fdtest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/torchtest build/host/machotest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/signtest build/host/proctest build/host/framehinttest build/host/iosurfacetest build/host/fileporttest build/host/plainformtest build/host/sensorstest build/host/wifitest build/host/regiontest build/host/commpagetest build/host/aiotest build/host/shareabletest build/host/threadinfotest /data/local/tmp/idroid/ >/dev/null
 adb shell /data/local/tmp/idroid/machotest
 adb shell /data/local/tmp/idroid/pathtest
 adb shell /data/local/tmp/idroid/fdtest
