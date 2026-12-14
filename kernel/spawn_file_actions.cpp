@@ -9,8 +9,11 @@
 #include <cstring>
 
 #include "darwin.h"
+#include "fileport.h"
+#include "kevent.h"
 #include "log.h"
 #include "path.h"
+#include "proc.h"
 #include "trap.h"
 
 namespace idroid::spawn {
@@ -36,7 +39,7 @@ enum : int {
 
 }  // namespace
 
-void apply_file_actions(const void* actions, bool cloexec_default, int log_fd) {
+void apply_file_actions(const void* actions, bool cloexec_default, int log_fd, bool setexec) {
   bool keep[kMaxFd] = {};
   if (actions) {
     int count;
@@ -46,6 +49,7 @@ void apply_file_actions(const void* actions, bool cloexec_default, int log_fd) {
       int type, fd;
       memcpy(&type, act, 4);
       memcpy(&fd, act + 4, 4);
+      if (type >= 0 && type <= 3 && (fileport::is_endpoint(fd) || proc::is_image_fd(fd))) continue;
       // What the action names for inheritance: the descriptor it creates or hands on.
       // XNU marks open's, dup2's new one and inherit's; close closes one, and chdir and
       // fchdir only use theirs (kern_exec.c: "Although PSFA_FCHDIR does have a file
@@ -61,6 +65,7 @@ void apply_file_actions(const void* actions, bool cloexec_default, int log_fd) {
         case kDup2: {
           int nfd;
           memcpy(&nfd, act + 8, 4);
+          if (fileport::is_endpoint(nfd) || proc::is_image_fd(nfd)) continue;
           if (nfd >= 0 && nfd < kMaxFd) keep[nfd] = true;
           break;
         }
@@ -73,20 +78,31 @@ void apply_file_actions(const void* actions, bool cloexec_default, int log_fd) {
           memcpy(&oflag, act + 8, 4);
           memcpy(&mode, act + 12, 2);
           char hp[path::kMax];
-          if (path::resolve(reinterpret_cast<const char*>(act + 14), !(oflag & d::O_NOFOLLOW_), hp) == 0) {
-            int nfd = open(hp, d::open_flags_to_linux(oflag), mode);
+          const char* gpth = reinterpret_cast<const char*>(act + 14);
+          if (path::resolve(gpth, !(oflag & (d::O_NOFOLLOW_ | d::O_SYMLINK_)), hp) == 0) {
+            int lflags = d::open_flags_to_linux(oflag, hp);
+            if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
+            int nfd = open(hp, lflags, mode);
             if (nfd >= 0 && nfd != fd) {
-              dup2(nfd, fd);
+              if (dup2(nfd, fd) >= 0) {
+                if (setexec) kevent::socket_gone(fd);
+                trap::net_fd_closed(fd);
+              }
               close(nfd);
             }
           }
           break;
         }
-        case kClose: close(fd); break;
+        case kClose:
+          if (setexec) kevent::socket_gone(fd);
+          trap::net_fd_closed(fd);
+          close(fd);
+          break;
         case kDup2: {
           int nfd;
           memcpy(&nfd, act + 8, 4);
           if (dup2(fd, nfd) >= 0 && fd != nfd) {
+            if (setexec) kevent::socket_duplicated(fd, nfd);
             trap::net_fd_closed(nfd);
             trap::necp_duplicated(fd, nfd);
           }
@@ -104,7 +120,11 @@ void apply_file_actions(const void* actions, bool cloexec_default, int log_fd) {
   }
   if (!cloexec_default) return;
   for (int fd = 0; fd < kMaxFd; ++fd)
-    if (!keep[fd] && fd != log_fd) close(fd);
+    if (!keep[fd] && fd != log_fd) {
+      if (setexec) kevent::socket_gone(fd);
+      trap::net_fd_closed(fd);
+      close(fd);
+    }
 }
 
 }  // namespace idroid::spawn

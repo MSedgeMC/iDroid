@@ -16,7 +16,10 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "../../kernel/fileport.h"
+#include "../../kernel/kevent.h"
 #include "../../kernel/path.h"
+#include "../../kernel/proc.h"
 #include "../../kernel/spawn_file_actions.h"
 #include "../../kernel/trap.h"
 
@@ -27,6 +30,16 @@ namespace trap {
 void net_fd_closed(int) {}
 void necp_duplicated(int, int, bool, bool) {}
 }  // namespace trap
+namespace fileport {
+bool is_endpoint(int) { return false; }
+}  // namespace fileport
+namespace kevent {
+void socket_gone(int) {}
+void socket_duplicated(int, int) {}
+}  // namespace kevent
+namespace proc {
+bool is_image_fd(int) { return false; }
+}  // namespace proc
 }  // namespace idroid
 
 namespace {

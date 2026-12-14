@@ -13,7 +13,8 @@ namespace idroid::spawn {
 // open, close, dup2, inherit (clear close-on-exec) and chdir, in order. With
 // cloexec_default, every descriptor the actions did not name as a result is then
 // closed, as XNU's fdt_exec closes at exec what was not marked for inheritance.
+// setexec is POSIX_SPAWN_SETEXEC (this process becomes the image: its kevent state is kept).
 // log_fd is the kernel's own log descriptor, which the guest cannot close (-1 if none).
-void apply_file_actions(const void* actions, bool cloexec_default, int log_fd);
+void apply_file_actions(const void* actions, bool cloexec_default, int log_fd, bool setexec = false);
 
 }  // namespace idroid::spawn
