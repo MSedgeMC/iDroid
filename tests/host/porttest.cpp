@@ -51,6 +51,10 @@ namespace memobj {
 void port_gone(uint64_t) {}
 void task_gone(int) {}
 }  // namespace memobj
+namespace fileport {
+void collect() {}
+void port_gone(uint64_t) {}
+}
 namespace iosurface {
 void port_gone(uint32_t) {}
 }  // namespace iosurface
