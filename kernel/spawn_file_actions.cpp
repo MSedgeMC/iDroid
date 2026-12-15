@@ -85,7 +85,7 @@ void apply_file_actions(const void* actions, bool cloexec_default, int log_fd, b
             int nfd = open(hp, lflags, mode);
             if (nfd >= 0 && nfd != fd) {
               if (dup2(nfd, fd) >= 0) {
-                if (setexec) kevent::socket_gone(fd);
+                if (setexec) kevent::fd_gone(fd);
                 trap::net_fd_closed(fd);
               }
               close(nfd);
@@ -94,7 +94,7 @@ void apply_file_actions(const void* actions, bool cloexec_default, int log_fd, b
           break;
         }
         case kClose:
-          if (setexec) kevent::socket_gone(fd);
+          if (setexec) kevent::fd_gone(fd);
           trap::net_fd_closed(fd);
           close(fd);
           break;
@@ -102,7 +102,7 @@ void apply_file_actions(const void* actions, bool cloexec_default, int log_fd, b
           int nfd;
           memcpy(&nfd, act + 8, 4);
           if (dup2(fd, nfd) >= 0 && fd != nfd) {
-            if (setexec) kevent::socket_duplicated(fd, nfd);
+            if (setexec) kevent::fd_duplicated(fd, nfd);
             trap::net_fd_closed(nfd);
             trap::necp_duplicated(fd, nfd);
           }
@@ -121,7 +121,7 @@ void apply_file_actions(const void* actions, bool cloexec_default, int log_fd, b
   if (!cloexec_default) return;
   for (int fd = 0; fd < kMaxFd; ++fd)
     if (!keep[fd] && fd != log_fd) {
-      if (setexec) kevent::socket_gone(fd);
+      if (setexec) kevent::fd_gone(fd);
       trap::net_fd_closed(fd);
       close(fd);
     }
