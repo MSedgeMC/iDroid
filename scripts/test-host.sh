@@ -9,6 +9,8 @@ set -e
 cd "$(dirname "$0")/.."
 # The shell tools test needs no cross build: it runs here, on the host.
 sh tests/host/triagelogtest.sh
+# The pointer mapping is plain Java: tested here where a JDK is, skipped on the device.
+sh tests/host/pointermaptest.sh
 
 # Keep these lists one test per line so concurrent PRs adding host tests do not
 # collide on a single line. PREBUILT_TESTS is sorted; HOST_TESTS preserves the

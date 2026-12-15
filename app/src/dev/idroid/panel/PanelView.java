@@ -232,6 +232,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private boolean mouseHasLast;
     private float mouseLastX, mouseLastY;
     private int mouseButtons;
+    private final float[] mousePoint = new float[2];  // where the last mouse event mapped, reused
     private boolean mouseSplashPress;  // a press the splash took: none of it goes to the desktop
     private volatile boolean naturalScroll;
     /**
@@ -1935,18 +1936,15 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         int buttons = mouseButtonMask(e);
         float nx, ny;
         synchronized (lock) {
-            if (!screen.isEmpty() && screen.width() > 0 && screen.height() > 0) {
-                nx = (x - screen.left) / screen.width();
-                ny = (y - screen.top) / screen.height();
-            } else if (viewW > 0 && viewH > 0) {
-                nx = x / viewW;
-                ny = y / viewH;
-            } else {
+            // The external display's SurfaceView holds the panel's rectangle, but this view
+            // gets the mouse: normalize against the view that received the event.
+            if (!PointerMap.normalize(x, y, viewW, viewH, screen.left, screen.top,
+                                      screen.width(), screen.height(), externalHolder != null, mousePoint)) {
                 return true;
             }
+            nx = mousePoint[0];
+            ny = mousePoint[1];
         }
-        nx = Math.max(0f, Math.min(1f, nx));
-        ny = Math.max(0f, Math.min(1f, ny));
         if (!mouseHasLast || nx != mouseLastX || ny != mouseLastY || buttons != mouseButtons) {
             mouseLastX = nx;
             mouseLastY = ny;
