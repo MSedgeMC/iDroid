@@ -295,6 +295,24 @@ int app_bundle_denies_rename(const char* from, const char* to, uint32_t euid, ui
   return app_bundle_denies(to, euid, egid, false);
 }
 
+int parent_denies(const char* host_path, uint32_t euid, uint32_t egid) {
+  if (euid == 0) return 0;  // root passes, as it does on Darwin
+  struct ::stat entry;
+  if (lstat(host_path, &entry) != 0) return 0;  // the call itself says what is missing
+  const char* slash = strrchr(host_path, '/');
+  if (!slash || slash == host_path) return 0;  // nothing is removed from "/"
+  char parent[path::kMax];
+  const size_t length = static_cast<size_t>(slash - host_path);
+  if (length >= sizeof parent) return 0;
+  memcpy(parent, host_path, length);
+  parent[length] = 0;
+  struct ::stat st;
+  if (stat(parent, &st) != 0) return 0;  // the call itself says what is missing
+  apply_guest_mode(st, parent, -1);
+  const int shift = st.st_uid == euid ? 6 : st.st_gid == egid ? 3 : 0;
+  return ((st.st_mode >> shift) & 3) == 3 ? 0 : EACCES_;  // write and search
+}
+
 int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow, bool is_new) {
   if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
   uint32_t v[2] = {uid, gid};

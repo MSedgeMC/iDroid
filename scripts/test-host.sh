@@ -66,6 +66,7 @@ if [ -x "$CXX" ]; then
   link_test stattest       tests/host/stattest.cpp "$OBJ/darwin.o" "$OBJ/path.o"
   link_test xattrtest      tests/host/xattrtest.cpp "$OBJ/darwin.o" "$OBJ/path.o"
   link_test bundletest     tests/host/bundletest.cpp "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/log.o"
+  link_test dirpermtest    tests/host/dirpermtest.cpp "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/log.o"
   link_test fileporttest   -Wl,-z,separate-code tests/host/fileporttest.cpp "$OBJ/fileport.o" "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/log.o"
   link_test torchtest      -Wl,-z,separate-code tests/host/torchtest.cpp "$OBJ/torch.o" "$OBJ/hostlink.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test wifitest       -Wl,-z,separate-code tests/host/wifitest.cpp "$OBJ/wifi.o" "$OBJ/hostlink.o" "$OBJ/shm.o" "$OBJ/counter.o"
@@ -134,6 +135,10 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/bundletest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/bundletest.cpp kernel/darwin.cpp kernel/path.cpp kernel/log.cpp -o build/host/bundletest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/dirpermtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/dirpermtest.cpp kernel/darwin.cpp kernel/path.cpp kernel/log.cpp -o build/host/dirpermtest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/msgtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
@@ -237,7 +242,7 @@ fi
 if [ "$TARGET" = local ]; then
   rm -rf "$OBJ"
   . scripts/device.sh
-  chmod 755 build/host/locktest build/host/pathtest build/host/credtest build/host/fdtest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/bundletest build/host/torchtest build/host/sensorstest build/host/wifitest build/host/fileporttest build/host/machotest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/signtest build/host/codesigntest build/host/sysctltest build/host/semtest build/host/framehinttest build/host/keventidletest build/host/peerwatchtest build/host/gpuperftest build/host/cputopotest build/host/iosurfacetest build/host/plainformtest build/host/regiontest build/host/commpagetest build/host/aiotest build/host/shareabletest build/host/shmtest build/host/threadinfotest
+  chmod 755 build/host/locktest build/host/pathtest build/host/credtest build/host/fdtest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/bundletest build/host/dirpermtest build/host/torchtest build/host/sensorstest build/host/wifitest build/host/fileporttest build/host/machotest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/signtest build/host/codesigntest build/host/sysctltest build/host/semtest build/host/framehinttest build/host/keventidletest build/host/peerwatchtest build/host/gpuperftest build/host/cputopotest build/host/iosurfacetest build/host/plainformtest build/host/regiontest build/host/commpagetest build/host/aiotest build/host/shareabletest build/host/shmtest build/host/threadinfotest
   build/host/machotest
   build/host/pathtest
   build/host/credtest
@@ -247,6 +252,7 @@ if [ "$TARGET" = local ]; then
   build/host/stattest
   build/host/xattrtest
   build/host/bundletest
+  build/host/dirpermtest
   build/host/torchtest
   build/host/wifitest
   build/host/fileporttest
@@ -276,7 +282,7 @@ if [ "$TARGET" = local ]; then
   build/host/workqtest
   exec build/host/locktest
 fi
-adb push -q build/host/locktest build/host/pathtest build/host/credtest build/host/fdtest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/bundletest build/host/torchtest build/host/sensorstest build/host/wifitest build/host/fileporttest build/host/machotest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/signtest build/host/codesigntest build/host/sysctltest build/host/semtest build/host/framehinttest build/host/keventidletest build/host/peerwatchtest build/host/gpuperftest build/host/cputopotest build/host/iosurfacetest build/host/plainformtest build/host/regiontest build/host/commpagetest build/host/aiotest build/host/shareabletest build/host/shmtest build/host/threadinfotest /data/local/tmp/idroid/ >/dev/null
+adb push -q build/host/locktest build/host/pathtest build/host/credtest build/host/fdtest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/bundletest build/host/dirpermtest build/host/torchtest build/host/sensorstest build/host/wifitest build/host/fileporttest build/host/machotest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/signtest build/host/codesigntest build/host/sysctltest build/host/semtest build/host/framehinttest build/host/keventidletest build/host/peerwatchtest build/host/gpuperftest build/host/cputopotest build/host/iosurfacetest build/host/plainformtest build/host/regiontest build/host/commpagetest build/host/aiotest build/host/shareabletest build/host/shmtest build/host/threadinfotest /data/local/tmp/idroid/ >/dev/null
 adb shell /data/local/tmp/idroid/machotest
 adb shell /data/local/tmp/idroid/pathtest
 adb shell /data/local/tmp/idroid/credtest
@@ -286,6 +292,7 @@ adb shell /data/local/tmp/idroid/socktest
 adb shell /data/local/tmp/idroid/stattest
 adb shell /data/local/tmp/idroid/xattrtest
 adb shell /data/local/tmp/idroid/bundletest
+adb shell /data/local/tmp/idroid/dirpermtest
 adb shell /data/local/tmp/idroid/torchtest
 adb shell /data/local/tmp/idroid/wifitest
 adb shell /data/local/tmp/idroid/fileporttest

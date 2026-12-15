@@ -93,6 +93,10 @@ int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool fo
 int app_bundle_denies(const char* host_path, uint32_t euid, uint32_t egid, bool existing);
 // The same for both ends of a rename, 0 where the source is missing (the rename says so).
 int app_bundle_denies_rename(const char* from, const char* to, uint32_t euid, uint32_t egid);
+// Whether euid/egid may add or remove an entry named by host_path: Darwin asks write and
+// search permission on the entry's directory (the guest's owner and mode), root passes.
+// EACCES_ where it may not, else 0 (also where the directory is missing: the call says so).
+int parent_denies(const char* host_path, uint32_t euid, uint32_t egid);
 // BSD file flags (chflags/fchflags, e.g. UF_DATAVAULT), persisted in user.idroid.flags.
 int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow = true);
 uint32_t get_guest_flags(const char* host_path, int fd, bool follow = true);
