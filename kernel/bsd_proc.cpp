@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -24,6 +25,8 @@
 #include "path.h"
 #include "trap.h"
 #include "proc.h"
+#include "signals.h"
+#include "threadinfo.h"
 #include "vm.h"
 #include "wifi.h"
 
@@ -85,6 +88,52 @@ Sys copy_out(uint64_t buf, uint64_t cap, const void* src, size_t len) {
   if (bufsize < 0 || static_cast<size_t>(bufsize) < len) return Sys::fail(d::ENOMEM_);
   if (!idroid::trap::copy_out(buf, src, len)) return Sys::fail(d::EFAULT_);
   return Sys::ok(len);
+}
+
+// One thread of a host process, as /proc/<pid>/task/<tid> gives it: its times in
+// absolute-time units, its state and priorities, and its name in `name`.
+bool thread_facts(int hp, int64_t tid, threadinfo::Facts* facts, char name[64]) {
+  static const long clk_tck = sysconf(_SC_CLK_TCK);
+  if (clk_tck <= 0) return false;
+  char path[80], line[1024];
+  snprintf(path, sizeof path, "/proc/%d/task/%lld/stat", hp, (long long)tid);
+  FILE* file = fopen(path, "re");
+  if (!file) return false;
+  const char* end = fgets(line, sizeof line, file) ? strrchr(line, ')') : nullptr;
+  fclose(file);
+  if (!end) return false;
+  char state = 0;
+  unsigned long long utime = 0, stime = 0;
+  long nice = 0;
+  if (sscanf(end + 1, " %c %*d %*d %*d %*d %*d %*u %*llu %*llu %*llu %*llu %llu %llu"
+                       " %*lld %*lld %*ld %ld",
+             &state, &utime, &stime, &nice) != 4) return false;
+  const uint64_t hz = static_cast<uint64_t>(clk_tck), freq = commpage::frequency();
+  facts->user_time = utime * freq / hz;
+  facts->system_time = stime * freq / hz;
+  facts->policy = 1;  // POLICY_TIMESHARE
+  switch (state) {
+    case 'R': facts->run_state = 1; break;           // TH_STATE_RUNNING
+    case 'T': case 't': facts->run_state = 2; break;  // TH_STATE_STOPPED
+    case 'D': facts->run_state = 4; break;            // TH_STATE_UNINTERRUPTIBLE
+    case 'Z': case 'X': facts->run_state = 5; break;  // TH_STATE_HALTED
+    default: facts->run_state = 3; break;             // TH_STATE_WAITING
+  }
+  // XNU's timeshare base priority is 31, and a lower nice value is a higher one.
+  int32_t base = static_cast<int32_t>(31 - nice);
+  facts->priority = facts->curpri = base < 0 ? 0 : (base > 63 ? 63 : base);
+  facts->maxpriority = 63;
+  snprintf(path, sizeof path, "/proc/%d/task/%lld/comm", hp, (long long)tid);
+  name[0] = 0;
+  if (FILE* comm = fopen(path, "re")) {
+    if (char* got = fgets(name, 64, comm)) {
+      size_t n = strlen(got);
+      while (n && (got[n - 1] == '\n' || got[n - 1] == '\r')) got[--n] = 0;
+    }
+    fclose(comm);
+  }
+  facts->name = name;
+  return true;
 }
 
 bool can_inspect(int32_t target, int32_t caller) {
@@ -342,6 +391,42 @@ Sys proc_info(Ctx&, const uint64_t* a) {
           uint8_t b[96] = {};
           taskinfo(b);
           return copy_out(buf, cap, b, sizeof b);
+        }
+        case 5: {  // PROC_PIDTHREADINFO: one thread, by the handle arg names
+          int hp = proc::host_pid_of(pid);
+          if (hp <= 0) return Sys::fail(d::ESRCH_);
+          if (!can_inspect(pid, caller)) return Sys::fail(d::EPERM_);
+          const int32_t tid = thread_of_handle(a[3]);
+          threadinfo::Facts facts;
+          char name[64];
+          if (tid <= 0 || !thread_facts(hp, tid, &facts, name)) return Sys::fail(d::ESRCH_);
+          uint8_t b[threadinfo::kProcThreadInfoSize] = {};
+          threadinfo::fill(b, facts);
+          return copy_out(buf, cap, b, sizeof b);
+        }
+        case 6: {  // PROC_PIDLISTTHREADS: the process's thread handles, eight bytes each
+          int hp = proc::host_pid_of(pid);
+          if (hp <= 0) return Sys::fail(d::ESRCH_);
+          if (!can_inspect(pid, caller)) return Sys::fail(d::EPERM_);
+          int32_t bufsize = static_cast<int32_t>(cap);
+          if (buf && bufsize < 0) return Sys::fail(d::ENOMEM_);
+          char dirpath[64];
+          snprintf(dirpath, sizeof dirpath, "/proc/%d/task", hp);
+          DIR* dir = opendir(dirpath);
+          if (!dir) return Sys::ok(0);
+          std::vector<uint64_t> handles;
+          while (dirent* ent = readdir(dir)) {
+            if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+            if (uint64_t handle = thread_handle(static_cast<int32_t>(strtoul(ent->d_name, nullptr, 10))))
+              handles.push_back(handle);
+          }
+          closedir(dir);
+          std::sort(handles.begin(), handles.end());
+          if (!buf) return Sys::ok(handles.size() * sizeof(uint64_t));
+          size_t fit = threadinfo::ids_fit(static_cast<size_t>(bufsize), handles.size());
+          if (fit && !idroid::trap::copy_out(buf, handles.data(), fit * sizeof(uint64_t)))
+            return Sys::fail(d::EFAULT_);
+          return Sys::ok(fit * sizeof(uint64_t));
         }
         case 8: case 22: case 23: {  // PROC_PIDREGIONPATHINFO[2|3]: proc_regioninfo (96) + vnode_info_path (1176)
           // bsd/sys/proc_info.h: flavors 8/22 take a starting guest address in arg; flavor 23

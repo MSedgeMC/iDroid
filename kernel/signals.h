@@ -110,6 +110,10 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
 // sampled from the host thread; cpu_usage and sleep_time are currently zero placeholders
 // and THREAD_EXTENDED_INFO priorities are fixed timeshare defaults (31/31/63).
 int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* count);
+// A thread's handle, as THREAD_IDENTIFIER_INFO names it (its guest thread pointer), and
+// back: what proc_info's thread queries take and give. 0 for one that is not here.
+uint64_t thread_handle(int32_t host_tid);
+int32_t thread_of_handle(uint64_t handle);
 // Where a system call returns to guest code: stops there while the thread is suspended.
 void stop_if_suspended(ThreadHost* th, ucontext_t* uc);
 
