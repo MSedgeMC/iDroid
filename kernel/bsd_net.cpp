@@ -953,15 +953,16 @@ Sys lo_sent(const Address& dst, bool dgram, long r, size_t size) {
   return sent(dgram, r);
 }
 
-// A connect to a private port: a port with no server is refused at once (Darwin's UDP
-// connect succeeds, and the first answer after it is the refusal); the socket keeps the port
-// for its sends all the same (net_lo_reconnect).
+// A connect to a private port names the peer; it does not look for its server. Darwin's
+// UDP connect succeeds before one exists (the refusal comes on a later send or receive),
+// and the socket keeps the port for those sends (net_lo_reconnect connects it again once
+// a server is there).
 Sys lo_connected(int fd, const Address& dst, Sys r) {
   if (!lo_routed(dst)) return r;
   int own = lo_bound_port(fd);
   int port = lo_port(reinterpret_cast<const sockaddr_un&>(dst.storage).sun_path, sizeof(sockaddr_un::sun_path));
   if (own >= 0 && port > 0) g_lo_peers[own] = static_cast<uint16_t>(port);
-  if (r.err == d::err(ENOENT)) return Sys::fail(d::err(ECONNREFUSED));
+  if (r.err == d::err(ENOENT) || r.err == d::err(ECONNREFUSED)) return Sys::ok();
   return r;
 }
 
