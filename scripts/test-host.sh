@@ -45,6 +45,7 @@ HOST_TESTS="
   fileporttest
   sensorstest
   msgtest
+  replyrighttest
   memobjtest
   iokittest
   scalertest
@@ -158,6 +159,7 @@ if [ -x "$CXX" ]; then
   link_test sensorstest    tests/host/sensorstest.cpp "$OBJ/sensors.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test machotest      tests/host/machotest.cpp
   link_test msgtest        tests/host/msgtest.cpp "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o"
+  link_test replyrighttest tests/host/replyrighttest.cpp "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test memobjtest     tests/host/memobjtest.cpp "$OBJ/memobj.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test iokittest      tests/host/iokittest.cpp "$OBJ/iokit.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/log.o"
   link_test scalertest     tests/host/scalertest.cpp "$OBJ/scaler.o" "$OBJ/log.o"
@@ -230,6 +232,10 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/msgtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/msgtest.cpp kernel/ipc.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/msgtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/replyrighttest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    tests/host/replyrighttest.cpp kernel/ipc.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/replyrighttest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/sensorstest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \

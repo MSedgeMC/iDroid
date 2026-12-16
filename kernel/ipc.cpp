@@ -2800,15 +2800,56 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
   return true;
 }
 
-uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_t* msg, uint32_t size,
-                     uint64_t reply_notifier) {
-  IpcHold h;
+// A right the guest gave in a message header, held by the kernel instead of a name: a
+// kernel-object request's reply right from the send until the reply (or its end). `gen`
+// tells the port slot's reuse, which the right alone cannot keep from happening here.
+struct HeldRight {
+  uint32_t port = 0, gen = 0;
+  uint8_t right = R_NONE;
+};
+
+// Takes the reply right of a kernel-object request out of the task's name space, as
+// copyin_msg does for an ordinary message. Under g->lock.
+static bool take_reply_right(uint32_t name, uint32_t disposition, HeldRight* held) {
+  uint32_t id = 0;
+  uint8_t right = R_NONE;
+  if (!copyin(name, disposition, &id, &right)) return false;
+  if (id && id != kDead) {
+    held->port = id;
+    held->gen = g->ports[id].gen;
+    held->right = right;
+  }
+  return true;
+}
+
+// Releases a held right that the reply did not use. Under g->lock. A port whose slot was
+// reused is not this right's any more: it is left alone, as XNU would have kept the
+// port object itself alive.
+static void drop_held(HeldRight* held) {
+  if (!held->port || held->right == R_NONE) return;
+  const Port& p = g->ports[held->port];
+  if (p.used && p.gen == held->gen) release_right(held->port, held->right);
+  held->port = 0;
+  held->right = R_NONE;
+}
+
+// Enqueues a message the kernel built to a destination right already taken (held or from
+// copyin). Under g->lock.
+static uint64_t kernel_send_right(uint32_t dest_id, uint32_t dest_gen, uint8_t right, const uint8_t* msg,
+                           uint32_t size, uint64_t reply_notifier) {
   const uint32_t notifier = port_for_key(reply_notifier);
-  uint32_t dest_id;
-  uint8_t right;
-  if (!copyin(dest_name, dest_disposition, &dest_id, &right) || !dest_id || dest_id == kDead) {
-    drop_send(notifier);
-    return MACH_SEND_INVALID_DEST;
+  if (dest_id) {
+    const Port& p = g->ports[dest_id];
+    if (!p.used || p.gen != dest_gen) {
+      // Its slot went to another port: this right is not that port's to release.
+      drop_send(notifier);
+      return MACH_SEND_INVALID_DEST;
+    }
+    if (!p.alive) {
+      release_right(dest_id, right);
+      drop_send(notifier);
+      return MACH_SEND_INVALID_DEST;
+    }
   }
   uint32_t bits, id;
   memcpy(&bits, msg, 4);
@@ -2816,7 +2857,7 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
   Msg* m;
   uint64_t r = copyin_msg(msg, size, bits & ~0x1F1Fu, 0, id, &m);
   if (r) {
-    release_right(dest_id, right);
+    if (dest_id) release_right(dest_id, right);
     drop_send(notifier);
     return r;
   }
@@ -2835,6 +2876,26 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
   return MACH_MSG_SUCCESS;
 }
 
+static uint64_t kernel_send_held(HeldRight* held, const uint8_t* msg, uint32_t size,
+                          uint64_t reply_notifier) {
+  const uint64_t r = kernel_send_right(held->port, held->gen, held->right, msg, size, reply_notifier);
+  held->port = 0;
+  held->right = R_NONE;
+  return r;
+}
+
+uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_t* msg, uint32_t size,
+                     uint64_t reply_notifier) {
+  IpcHold h;
+  uint32_t dest_id;
+  uint8_t right;
+  if (!copyin(dest_name, dest_disposition, &dest_id, &right) || !dest_id || dest_id == kDead) {
+    drop_send(port_for_key(reply_notifier));
+    return MACH_SEND_INVALID_DEST;
+  }
+  return kernel_send_right(dest_id, g->ports[dest_id].gen, right, msg, size, reply_notifier);
+}
+
 uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
   if (a.options & 1) {
     uint8_t* buf = reinterpret_cast<uint8_t*>(a.buf);
@@ -2844,6 +2905,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     int32_t kpid = -1;
     uint64_t send_err = MACH_MSG_SUCCESS;
     DeallocList deallocs;
+    HeldRight held;  // the reply right, once taken from the guest
     {
       IpcHold h;
       Entry* re = entry(a.remote);
@@ -2854,6 +2916,10 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
           int slot = static_cast<int>(kdata);
           if (slot >= 0 && slot < kMaxTasks && g->tasks[slot].used) kpid = g->tasks[slot].pid;
         }
+        // The reply right is the sender's until the send, as in ipc_kmsg_copyin: taken
+        // here so MIG dispatch cannot see or use it again, and held until the reply.
+        if (a.local && !take_reply_right(a.local, (a.bits >> 8) & 0x1F, &held))
+          send_err = MACH_SEND_INVALID_DEST;
       } else {
         uint32_t dest_id;
         uint8_t right;
@@ -2883,19 +2949,26 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       mig::Request rq{a.bits, a.send_size, a.remote, a.local, a.voucher, a.id, buf + 24};
       rq.kobj_data = kdata;
       rq.kobj_pid = kpid;
-      if (!mig::parse(rq)) return MACH_SEND_INVALID_DATA;
+      if (!mig::parse(rq)) {
+        IpcHold h;
+        drop_held(&held);
+        return MACH_SEND_INVALID_DATA;
+      }
       uint8_t reply[4096 + 512];  // an io_connect_method reply carries up to 4096 bytes inband
       uint32_t rsize = 0;
       uint64_t reply_notifier = 0;
       mig::serve(c, kind, rq, reply, sizeof reply, &rsize, &reply_notifier);
       ILOG(kTrap, "  kobject %d id %u -> reply %u", static_cast<int>(kind), a.id, rsize);
-      uint32_t local_disp = (a.bits >> 8) & 0x1F;
-      if ((a.local && rsize) || reply_notifier) {
-        uint64_t r = kernel_send(rsize ? a.local : 0, local_disp, reply, rsize, reply_notifier);
+      if ((held.port && rsize) || reply_notifier) {
+        IpcHold h;
+        uint64_t r = kernel_send_held(&held, reply, rsize, reply_notifier);
         if (r && a.local && rsize) {
           logf("ikernel: MIG %u reply to %#x failed: %#llx", a.id, a.local, (unsigned long long)r);
           return 0x10000009;  // MACH_SEND_INVALID_REPLY
         }
+      } else {
+        IpcHold h;
+        drop_held(&held);
       }
     }
   }
