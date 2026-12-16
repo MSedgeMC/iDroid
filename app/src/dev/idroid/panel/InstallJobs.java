@@ -157,7 +157,8 @@ final class InstallJobs {
     static final String HELPER = "assets/share/Payload/Install.app/";
 
     static boolean bundledHelper(java.util.zip.ZipFile apk) {
-        for (String file : new String[]{"Info.plist", "Install", "PlugIns/Share.appex/Info.plist", "PlugIns/Share.appex/Share"}) {
+        for (String file : new String[]{"Info.plist", "Install", "PlugIns/Share.appex/Info.plist", "PlugIns/Share.appex/Share",
+                "PlugIns/Folder.appex/Info.plist", "PlugIns/Folder.appex/Folder"}) {
             java.util.zip.ZipEntry entry = apk.getEntry(HELPER + file);
             if (entry == null || entry.isDirectory() || entry.getSize() <= 0) return false;
         }
@@ -210,6 +211,23 @@ final class InstallJobs {
     // Check in handoff order: the daemon creates the transaction before moving the inbox entry.
     private boolean published(String id) {
         return new File(inbox, id).isDirectory() || new File(transactions, id).isDirectory();
+    }
+
+    // The Android worker may be done while the guest is still registering the bundle.
+    // Check the inbox first so a claim moving into transactions cannot slip between scans.
+    boolean guestBusy() {
+        for (File dir : new File[]{inbox, transactions}) {
+            File[] entries = dir.listFiles();
+            if (entries == null) {
+                if (dir.exists()) return true;
+                continue;
+            }
+            for (File entry : entries) {
+                String name = entry.getName();
+                if (!name.startsWith(".") && !name.endsWith(".part") && entry.isDirectory()) return true;
+            }
+        }
+        return false;
     }
 
     List<Job> list() {

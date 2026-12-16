@@ -34,6 +34,7 @@
 #include "battery.h"
 #include "sensors.h"
 #include "log.h"
+#include "panel_reader.h"
 #include "pidfd.h"
 #include "shm.h"
 #include "torch.h"
@@ -75,7 +76,6 @@ constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
 constexpr uint32_t kCursorOptInMagic = 0x55434449;  // 'IDCU'
 constexpr uint32_t kSensorRateMagic = 0x52534449;  // 'IDSR'
 constexpr uint32_t kSensorMagic = 0x4e534449;      // 'IDSN'
-constexpr uint32_t kDeviceMotionMagic = 0x4d444449;  // 'IDDM'
 constexpr uint32_t kStylusAttrMagic = 0x41504449;    // 'IDPA'
 constexpr uint32_t kStylusMagic = 0x4e504449;        // 'IDPN'
 
@@ -86,6 +86,7 @@ uint32_t g_host_changes = 0;  // those of pictures the GPU's host shows itself (
 std::atomic<bool (*)(Picture*)> g_scanout_lock{nullptr};
 std::atomic<void (*)()> g_scanout_unlock{nullptr};
 bool g_power = true;
+uint32_t g_brightness = 0;  // slider + 1, zero until CoreBrightness publishes a position
 uint32_t g_sensor_us[kSensors + 1] = {};  // by Sensor: how often iOS wants its samples, 0 none (under g_lock)
 uint32_t g_cursor_img_seq = 0;  // under g_lock
 uint32_t g_cursor_w = 0, g_cursor_h = 0;  // under g_lock
@@ -114,33 +115,15 @@ bool write_all(int fd, const void* p, size_t n) {
   return true;
 }
 
-bool read_all(int fd, void* p, size_t n) {
-  uint8_t* b = static_cast<uint8_t*>(p);
-  while (n) {
-    ssize_t r = recv(fd, b, n, 0);
-    if (r < 0 && errno == EINTR) continue;
-    if (r <= 0) return false;
-    b += r;
-    n -= static_cast<size_t>(r);
-  }
-  return true;
-}
-
 // Reads the client's input until it closes the connection.
 void* touch_main(void* arg) {
   PanelClient* client = static_cast<PanelClient*>(arg);
   const int fd = client->fd;
-  uint8_t pkt[20];
-  size_t have = 0;
+  PanelReader reader;
+  auto receive = [fd](uint8_t* p, size_t n) { return recv(fd, p, n, 0); };
   uint64_t at = 0;  // when the client's touches happened, as it last said
   float pen_pressure = 0.f, pen_altitude = 0.f, pen_azimuth = 0.f;
-  while (true) {
-    ssize_t r = recv(fd, pkt + have, sizeof pkt - have, 0);
-    if (r < 0 && errno == EINTR) continue;
-    if (r <= 0) break;
-    have += static_cast<size_t>(r);
-    if (have < sizeof pkt) continue;
-    have = 0;
+  while (const uint8_t* pkt = reader.next(receive)) {
     uint32_t magic, w[4];
     memcpy(&magic, pkt, 4);
     memcpy(w, pkt + 4, 16);
@@ -171,11 +154,8 @@ void* touch_main(void* arg) {
       memcpy(&in.z, &w[3], 4);
       in.time_ns = at;
     } else if (magic == kDeviceMotionMagic) {
-      uint8_t rest[28];
-      if (!read_all(fd, rest, sizeof rest)) break;
       in.kind = Input::kDeviceMotion;
-      memcpy(in.motion, w, 16);
-      memcpy(in.motion + 4, rest, 24);
+      memcpy(in.motion, pkt + 4, 40);  // 48-byte record: magic + 10 floats + padding
       in.time_ns = at;
     } else if (magic == kKeyMagic) {
       in.kind = Input::kKey;
@@ -313,10 +293,17 @@ void* serve_client(void* arg) {
   uint32_t seen_host = g_host_changes;
   pthread_mutex_unlock(&g_lock);
   pthread_t reader;
-  create_host_thread(&reader, nullptr, touch_main, &client);
+  const int err = create_host_thread(&reader, nullptr, touch_main, &client);
+  if (err != 0) {
+    // 只有输入线程会报告对端断开。创建失败后不能等待它或 join 未初始化的句柄。
+    logf("ikernel: panel link: cannot start input reader: errno %d", err);
+    close(fd);
+    return nullptr;
+  }
   std::vector<uint8_t> out;
   uint64_t sent_hash = 0, scanned_at = 0;
   int sent_power = -1;
+  uint32_t sent_brightness = 0;
   uint32_t sent_sensor_us[kSensors + 1] = {};  // a new client samples nothing
   uint32_t sent_cursor_img = 0;
   uint32_t sent_cursor_pos = 0;
@@ -337,7 +324,7 @@ void* serve_client(void* arg) {
     pthread_mutex_lock(&g_lock);
     while (true) {
       gone = client.gone;
-      power_changed = !gone && sent_power != g_power;
+      power_changed = !gone && (sent_power != g_power || sent_brightness != g_brightness);
       sensor = (gone || power_changed) ? 0 : sensor_changed();
       cursor_img = !gone && !power_changed && !sensor && client.wants_cursor &&
                    g_cursor_img_seq != 0 && sent_cursor_img != g_cursor_img_seq;
@@ -374,6 +361,7 @@ void* serve_client(void* arg) {
       hdr[0] = kPowerMagic;
       hdr[1] = g_power;
       hdr[2] = static_cast<uint32_t>(g_refresh_hz);
+      hdr[3] = sent_brightness = g_brightness;
     } else if (sensor) {
       sent_sensor_us[sensor] = g_sensor_us[sensor];
       hdr[0] = kSensorRateMagic;
@@ -493,7 +481,10 @@ void* listen_main(void*) {
         continue;
       }
       pthread_t thread;
-      if (create_host_thread(&thread, nullptr, serve_client, reinterpret_cast<void*>(static_cast<intptr_t>(fd))) != 0) {
+      const int err = create_host_thread(&thread, nullptr, serve_client,
+                                         reinterpret_cast<void*>(static_cast<intptr_t>(fd)));
+      if (err != 0) {
+        logf("ikernel: panel link: cannot start client thread: errno %d", err);
         close(fd);
         continue;
       }
@@ -1004,8 +995,15 @@ void* volume_main(void* arg) {
           have_pending = false;  // what the last client could not take is not this one's
           have_in = 0;
           fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
-          // What iOS has now: a link that comes back must not wait for a change.
-          if (have_last) send(client, last, sizeof last, MSG_DONTWAIT | MSG_NOSIGNAL);
+          // What iOS has now: a link that comes back must not wait for a change. Marked as
+          // the replay, for the app to drop it if the phone's volume is the newer one.
+          if (have_last) {
+            uint8_t replay[8];
+            memcpy(replay, &kVolumeReplayMagic, sizeof kVolumeReplayMagic);
+            memcpy(replay + sizeof kVolumeReplayMagic, last + sizeof kVolumeReplayMagic,
+                   sizeof replay - sizeof kVolumeReplayMagic);
+            send(client, replay, sizeof replay, MSG_DONTWAIT | MSG_NOSIGNAL);
+          }
         }
       }
     }
@@ -1045,7 +1043,13 @@ void* volume_main(void* arg) {
           uint32_t magic;
           memcpy(&magic, inrec, 4);
           // A volume the phone set goes to the guest, which applies it to iOS's own.
-          if (magic == kVolumeMagic) send(in, inrec, sizeof inrec, MSG_DONTWAIT | MSG_NOSIGNAL);
+          if (magic == kVolumeMagic) {
+            send(in, inrec, sizeof inrec, MSG_DONTWAIT | MSG_NOSIGNAL);
+            // The guest applies it: what a link that comes back is told is this, not the
+            // level from before the phone set its own.
+            memcpy(last, inrec, sizeof last);
+            have_last = true;
+          }
           have_in = 0;
         }
       } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
@@ -1116,12 +1120,23 @@ int volume_open(bool cloexec) {
 
 void start() {
   if (!served() || g_started.exchange(true)) return;
+  // changed() 每帧都可能调用。仅获得启动权的线程读写重试时间，避免失败时逐帧创建线程和刷日志。
+  static uint64_t retry_at = 0;
+  if (retry_at && now_ms() < retry_at) {
+    g_started = false;
+    return;
+  }
   pthread_t t;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-  create_host_thread(&t, &attr, listen_main, nullptr);
+  const int err = create_host_thread(&t, &attr, listen_main, nullptr);
   pthread_attr_destroy(&attr);
+  if (err != 0) {
+    retry_at = now_ms() + 1000;
+    g_started = false;
+    logf("ikernel: panel link: cannot start listener: errno %d", err);
+  }
 }
 
 bool serve_battery(const char* path) {
@@ -1398,6 +1413,15 @@ void torch_after_fork(bool child) {
 }
 
 void set_input_sink(InputSink sink) { g_sink.store(sink); }
+
+void brightness(uint32_t slider) {
+  pthread_mutex_lock(&g_lock);
+  if (g_brightness != slider + 1) {
+    g_brightness = slider + 1;
+    pthread_cond_broadcast(&g_cond);
+  }
+  pthread_mutex_unlock(&g_lock);
+}
 
 void power(bool on) {
   pthread_mutex_lock(&g_lock);

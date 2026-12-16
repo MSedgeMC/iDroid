@@ -14,6 +14,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -54,7 +56,7 @@ final class Gpu {
     static final String PANVK = "libvulkan_panfrost.so";
     private static final String SHIM = "libidroid_vulkan.so";
     /** Beside the root: the driver the last host that took a device had ("system", "turnip", "panvk"). */
-    private static final String DRIVER = "gpu-driver";
+    static final String DRIVER = "gpu-driver";
 
     enum Driver {
         SYSTEM("system", "the device's driver"),
@@ -62,6 +64,35 @@ final class Gpu {
         PANVK("panvk", "PanVK");
         final String id, label;
         Driver(String id, String label) { this.id = id; this.label = label; }
+    }
+
+    enum DriverMode {
+        AUTO(R.string.settings_gpu_driver_auto),
+        TURNIP(R.string.settings_gpu_driver_turnip),
+        SYSTEM(R.string.settings_gpu_driver_system);
+
+        private static final String PREF = "gpu_driver_mode";
+        final int label;
+
+        DriverMode(int label) {
+            this.label = label;
+        }
+
+        static DriverMode current(Context c) {
+            String saved = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getString(PREF, AUTO.name());
+            try { return valueOf(saved); }
+            catch (IllegalArgumentException e) { return AUTO; }
+        }
+
+        void save(Context c) {
+            c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putString(PREF, name()).apply();
+        }
+    }
+
+    private static boolean prefersTurnipSoc() {
+        if (android.os.Build.VERSION.SDK_INT < 31) return false;
+        String soc = android.os.Build.SOC_MODEL;
+        return "SM6475".equalsIgnoreCase(soc);
     }
 
     enum TurnipMode {
@@ -90,6 +121,29 @@ final class Gpu {
         }
     }
 
+    /** The user's choice to have iOS drawn on the CPU where the GPU cannot draw for it. */
+    private static final String CPU_PREF = "cpu_rendering";
+
+    static boolean cpuChosen(Context c) {
+        return c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(CPU_PREF, false);
+    }
+
+    static void chooseCpu(Context c, boolean on) {
+        c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putBoolean(CPU_PREF, on).apply();
+    }
+
+    /**
+     * Drawn on the CPU iOS is slow, and where that was what a device got without asking, it
+     * read as a bug of iDroid's. So a device whose GPU cannot draw for iOS is not supported:
+     * the guide stops at its GPU step and a boot does not start (Kernel.boot), unless the
+     * user chose CPU rendering there, told what to expect (SetupActivity.chooseCpu; Settings
+     * turns it off again). For development an empty file no-gpu beside the root leaves the
+     * GPU out on purpose.
+     */
+    static boolean cpuAllowed(Context c, File home) {
+        return cpuChosen(c) || new File(home, "no-gpu").exists();
+    }
+
     /**
      * Starts the host and returns ikernel's options for a boot that draws with it; none
      * where there is no host to start. See attempts() for driver and compositor selection.
@@ -110,6 +164,7 @@ final class Gpu {
                         && new File(bundleDst, "Contents/MacOS/reims-graphics").exists();
                 if (!hasMacBundle) return Collections.emptyList();
             }
+            invalidateStaleCache(c, dir, host, bundleDst);
             // Inspect the previous boot's log before clearing it (preferTurnip).
             List<Attempt> order = attempts(c, home, device);
             log.delete();
@@ -143,10 +198,11 @@ final class Gpu {
                 if (listens(p, log, from, SOCKET)) {
                     Log.i(TAG, "the GPU's host is up (" + a.name() + ", " + a.probe + ")");
                     remember(c, home, a.driver);
-                    if (device == Device.PHONE) {
+                    if (device == Device.PHONE || device == Device.PAD) {
                         try {
                             File root = new File(home, "root");
-                            if (a.probe == Probe.SERVICES || a.probe == Probe.APPS) PosterCache.refresh(root);
+                            if (device == Device.PHONE && (a.probe == Probe.SERVICES || a.probe == Probe.APPS))
+                                PosterCache.refresh(root);
                             else PosterCache.refreshEmpty(root);
                         } catch (IOException e) {
                             Log.w(TAG, "cannot refresh wallpaper thumbnails", e);
@@ -267,7 +323,14 @@ final class Gpu {
     private static List<Attempt> attempts(Context c, File home, Device device) {
         boolean shim = new File(c.getApplicationInfo().nativeLibraryDir, SHIM).isFile();
         boolean appsOnly = device != Device.MAC && new File(home, "gpu-apps-only").exists();
-        return attempts(device, drivers(c, home), shim, appsOnly);
+        return attempts(device, drivers(c, home), shim, appsOnly, cpuAllowed(c, home));
+    }
+
+    /** Without the attempts that leave iOS drawn on the CPU (a host for the wallpapers alone), unless allowed. */
+    static List<Attempt> attempts(Device device, List<Driver> drivers, boolean shim, boolean appsOnly, boolean cpu) {
+        List<Attempt> order = attempts(device, drivers, shim, appsOnly);
+        if (!cpu) order.removeIf(a -> a.probe.cpuRendering());
+        return order;
     }
 
     static List<Attempt> attempts(Device device, List<Driver> drivers, boolean shim, boolean appsOnly) {
@@ -315,20 +378,27 @@ final class Gpu {
         available.add(Driver.SYSTEM);
         if (hasDriver(c, Driver.TURNIP)) available.add(Driver.TURNIP);
         if (hasDriver(c, Driver.PANVK)) available.add(Driver.PANVK);
-        if (home != null) {
-            String currentStamp = stamp(c);
-            if (available.contains(Driver.TURNIP) && preferTurnip(home, currentStamp, Device.current(c))) {
-                available.remove(Driver.TURNIP);
-                available.add(0, Driver.TURNIP);
-            } else {
-                List<String> saved = Kernel.lines(new File(home, DRIVER));
-                if (saved.size() == 2 && currentStamp.equals(saved.get(1))) {
-                    for (Driver d : available) {
-                        if (d.id.equals(saved.get(0))) {
-                            available.remove(d);
-                            available.add(0, d);
-                            break;
-                        }
+        DriverMode pref = DriverMode.current(c);
+        if (pref == DriverMode.TURNIP && available.contains(Driver.TURNIP)) {
+            available.remove(Driver.TURNIP);
+            available.add(0, Driver.TURNIP);
+            return available;
+        }
+        if (pref == DriverMode.SYSTEM) {
+            return available;
+        }
+        String currentStamp = stamp(c);
+        if (available.contains(Driver.TURNIP) && preferTurnip(home, currentStamp, Device.current(c))) {
+            available.remove(Driver.TURNIP);
+            available.add(0, Driver.TURNIP);
+        } else if (home != null) {
+            List<String> saved = Kernel.lines(new File(home, DRIVER));
+            if (saved.size() == 2 && currentStamp.equals(saved.get(1))) {
+                for (Driver d : available) {
+                    if (d.id.equals(saved.get(0))) {
+                        available.remove(d);
+                        available.add(0, d);
+                        break;
                     }
                 }
             }
@@ -337,11 +407,18 @@ final class Gpu {
     }
 
     static boolean preferTurnip(File home, String stamp, Device device) {
-        List<String> record = Kernel.lines(new File(home, DRIVER));
+        return preferTurnip(home, stamp, device, prefersTurnipSoc());
+    }
+
+    static boolean preferTurnip(File home, String stamp, Device device, boolean preferSoc) {
+        List<String> record = home != null ? Kernel.lines(new File(home, DRIVER))
+                : java.util.Collections.emptyList();
+        if (preferSoc && (record.size() != 2 || !stamp.equals(record.get(1)))) return true;
         if (record.equals(java.util.Arrays.asList("turnip", stamp))) return true;
         // The probe only creates a device. It can still be lost drawing the first
         // login frame. Check the previous boot's first 64 KiB before clearing it.
-        return device == Device.MAC && record.equals(java.util.Arrays.asList("system", stamp))
+        return home != null && device == Device.MAC
+                && record.equals(java.util.Arrays.asList("system", stamp))
                 && says(new File(home, "gpu-host.log"), 0, "(rt-device-lost)");
     }
 
@@ -595,10 +672,44 @@ final class Gpu {
         return allowed;
     }
 
+    /** Clear compiled pipeline/shader caches when the APK, GPU binaries, or OS fingerprint changes. */
+    private static void invalidateStaleCache(Context c, File dir, File host, File bundleDst) {
+        File bundleBin = new File(bundleDst, "reims-graphics");
+        if (!bundleBin.exists()) bundleBin = new File(bundleDst, "Contents/MacOS/reims-graphics");
+        File apk = new File(c.getApplicationInfo().sourceDir);
+        String fp = apk.length() + ":" + apk.lastModified()
+                + "|" + host.length() + ":" + host.lastModified()
+                + "|" + bundleBin.length() + ":" + bundleBin.lastModified()
+                + "|" + Build.FINGERPRINT;
+        File marker = new File(dir, ".cache-version");
+        List<String> prev = Kernel.lines(marker);
+        if (!prev.isEmpty() && fp.equals(prev.get(0).trim())) return;
+        File cacheDir = new File(dir, ".cache");
+        deleteTree(new File(cacheDir, "reims-vgpu-rt"));
+        deleteTree(new File(cacheDir, "mesa"));
+        try (FileOutputStream out = new FileOutputStream(marker)) {
+            out.write((fp + "\n").getBytes(StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            Log.w(TAG, "cannot write gpu cache version marker", e);
+        }
+    }
+
+    private static void deleteTree(File f) {
+        if (f == null || !f.exists()) return;
+        if (!Files.isSymbolicLink(f.toPath())) {
+            File[] children = f.listFiles();
+            if (children != null) {
+                for (File child : children) deleteTree(child);
+            }
+        }
+        f.delete();
+    }
+
     /** The bundle's files (those under `from` in the package) into `to`, where they differ; false where the package has none. */
     private static boolean installBundle(Context c, String from, File to) throws IOException {
+        File stamp = BundleAssets.stampFile(new File(c.getFilesDir(), "bundle-stamps"), from, to);
         return BundleAssets.install(
-                new File(c.getApplicationInfo().sourceDir), from, to, false, GuestFiles::chmod) > 0;
+                new File(c.getApplicationInfo().sourceDir), from, to, false, GuestFiles::chmod, stamp) > 0;
     }
 
     /** Whether `log`, from byte `from` on (its first 64 KiB of that), says `what`. */
