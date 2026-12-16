@@ -3874,14 +3874,23 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // aks_get_device_state(handle) returns a DER SET of key/value SEQUENCEs.
         // MobileKeyBag reads the integer "sls" as the device lock state. On a device
         // without a passcode that state is 3 (disabled), distinct from selector 7's flags.
+        // The handle and the shape of the reply buffer do not change it: a caller that
+        // asks for scalar outputs, or sends its handle as input data, gets the state too
+        // rather than kIOReturnBadArgument, which it reads as a failed keybag query.
         constexpr uint8_t state[] = {0x31, 10, 0x30, 8, 0x0c, 3, 's', 'l', 's', 0x02, 1, 3};
-        if (scalars.size() != 1 || !inband.empty() || scalar_out != 0) {
-          out.ret = kIOReturnBadArgument;
-          return true;
+        if (ool_addr && ool_out) {
+          if (ool_out < sizeof state || !vm::range_in_guest(ool_addr, sizeof state)) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
+          memcpy(reinterpret_cast<void*>(ool_addr), state, sizeof state);
+          ool_written = sizeof state;
+          inband_out = 0;
+        } else {
+          if (inband_out < sizeof state) { out.ret = kIOReturnNoSpace; return true; }
+          inband_out = sizeof state;
+          memcpy(obytes.data(), state, sizeof state);
         }
-        if (inband_out < sizeof state) { out.ret = kIOReturnNoSpace; return true; }
-        inband_out = sizeof state;
-        memcpy(obytes.data(), state, sizeof state);
       } else if (cls == "IOPMrootDomain" && selector == 17 && scalar_out >= 1) {
         // kPMRequestIdleSleepRevert -> bool (1 = awake / revert succeeded).
         // powerd calls this in IOPMAssertionDeclareSystemActivityWithProperties;
