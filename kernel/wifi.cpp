@@ -677,21 +677,15 @@ Sys handle_set_a80211(const A80211Req& req) {
       }
       return Sys::ok();
     }
-    case 19: {  // POWER: the guest's switch, kept across Android's reports
+    case 19:  // POWER: the guest's switch, kept across Android's reports
+      // Android owns the radio, and echoing this request as POWER_CHANGED makes
+      // wifid reassert power in a loop; only report() sends that event.
       if (g_shared) {
-        const bool on = req.req_val != 0;
-        bool changed = false;
-        {
-          shm::Hold hold(g_shared->lock);
-          changed = !g_shared->power_set || g_shared->power_on != on;
-          g_shared->power_set = true;
-          g_shared->power_on = on;
-          if (changed) push_80211_event_locked(kEvtPowerChanged);
-        }
-        if (changed) shm::futex_wake_all(&g_shared->event_seq);
+        shm::Hold hold(g_shared->lock);
+        g_shared->power_set = true;
+        g_shared->power_on = req.req_val != 0;
       }
       return Sys::ok();
-    }
     case 20: {  // ASSOCIATE: report current host state
       Report r{};
       current(&r);
@@ -914,6 +908,14 @@ void on_fd_closed(int fd) {
     close(s.write_fd);
     return true;
   });
+}
+
+bool is_internal_fd(int fd) {
+  if (fd < 0) return false;
+  std::lock_guard<std::mutex> hold(g_kev_lock);
+  for (const auto& s : g_kev_sockets)
+    if (s.write_fd == fd) return true;
+  return false;
 }
 
 bool handle_ioctl(int /*fd*/, uint32_t cmd, uint64_t arg, Sys* out) {

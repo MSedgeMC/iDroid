@@ -636,15 +636,16 @@ namespace {
 // Apple's lossless-compression formats (the '&' ones) are served as their linear
 // equivalents: nothing here compresses or decompresses, so a surface asked for in a
 // compressed format is backed linearly and reported as the linear format — which every
-// reader and writer (the guest's Metal, the GPU host) then agrees on. All four
+// reader and writer (the guest's Metal, the GPU host) then agrees on. All these
 // compressed formats arrive from the guest with 16x16 compressed-tile plane geometry
 // (element_width=16, element_height=16, bytes_per_element=1024/2048/256) and a
 // compressed alloc_size estimate: strip that tile geometry so layout_at() derives true
 // linear strides and plane offsets, otherwise reims-vgpu sees a tile-row bytes_per_row
-// (e.g. 98304 for 1536px) and refuses BufferTextureLayout. Only the four asked for
+// (e.g. 98304 for 1536px) and refuses BufferTextureLayout. Only the five asked for
 // today are mapped (&BGA is Lossless_32BGRA, &RhA Lossless_64RGBAHalf, &w3r the AGX
-// form of w30r, &b38 the two-plane form of b3a8); any other '&' format is left as-is
-// for the caller in method() to refuse with Unsupported before layout (#949, #1045).
+// form of w30r, &b38 the two-plane form of b3a8, &20h the form of 2C0h); any other
+// '&' format is left as-is for the caller in method() to refuse with Unsupported
+// before layout (#949, #1045).
 void compress_normalize(Props& p) {
   auto clear_compressed_single = [&](uint32_t linear_fmt, uint16_t bpe) {
     if (p.plane_count) {
@@ -664,6 +665,7 @@ void compress_normalize(Props& p) {
     case 0x26424741: clear_compressed_single(0x42475241, 4); break;  // &BGA -> BGRA
     case 0x26526841: clear_compressed_single(0x52476841, 8); break;  // &RhA -> RGhA
     case 0x26773372: clear_compressed_single(0x77333072, 4); break;  // &w3r -> w30r
+    case 0x26323068: clear_compressed_single(0x32433068, 4); break;  // &20h -> 2C0h
     case 0x26623338: {  // &b38 -> b3a8 (10-bit color plane + 8-bit alpha plane)
       p.pixel_format = 0x62336138;
       p.alloc_size = 0;
@@ -697,15 +699,19 @@ void compress_normalize(Props& p) {
   }
 }
 
+// The video formats IOSurface lays out itself as two planes: luma, then chroma.
+bool biplanar_format(uint32_t format) {
+  return format == 0x34323076 || format == 0x34323066 ||  // 420v 420f
+         format == 0x78343230 || format == 0x78663230;    // x420 xf20
+}
+
 // layout() with the strides and plane offsets it derives aligned to `row_align`.
 bool layout_at(Props& p, uint64_t row_align) {
   compress_normalize(p);
   if (!p.pixel_format && !p.bytes_per_element && !p.plane_count && !p.alloc_size) p.pixel_format = 0x42475241;  // BGRA
   if (!p.element_width) p.element_width = 1;
   if (!p.element_height) p.element_height = 1;
-  bool biplanar = p.pixel_format == 0x34323076 || p.pixel_format == 0x34323066 ||  // 420v 420f
-                  p.pixel_format == 0x78343230 || p.pixel_format == 0x78663230;    // x420 xf20
-  if (biplanar && !p.plane_count) {
+  if (biplanar_format(p.pixel_format) && !p.plane_count) {
     bool ten = (p.pixel_format >> 24) == 'x';
     p.plane_count = 2;
     p.planes[0] = {p.width, p.height, 0, 0, 0, static_cast<uint16_t>(ten ? 2 : 1), 1, 1};
@@ -790,6 +796,7 @@ bool planes_overlap(const Props& p) {
 // at an offset it gave) is laid out at 64 bytes, as it was without a host: the GPU then works on a
 // copy of the surface, and no surface that a 64-byte layout takes is refused.
 bool layout(Props& p) {
+  const Props asked = p;
   const uint64_t host = gpu::surface_row_alignment();
   if (host > kRowAlign) {
     Props wide = p;
@@ -798,7 +805,21 @@ bool layout(Props& p) {
       return true;
     }
   }
-  return layout_at(p, kRowAlign) && !planes_overlap(p);
+  if (layout_at(p, kRowAlign) && !planes_overlap(p)) return true;
+  // A video surface whose creator's plane geometry does not lay out: IOSurface's own two
+  // planes for the format back it instead, and the reply tells the creator the layout it got.
+  // The creator's size still has to hold them (layout_at checks it), so a short one is
+  // refused as before.
+  if (!biplanar_format(asked.pixel_format) || !asked.plane_count) return false;
+  Props derived = asked;
+  derived.plane_count = 0;
+  derived.bytes_per_row = 0;
+  derived.bytes_per_element = 0;
+  derived.offset = 0;
+  for (Plane& pl : derived.planes) pl = {};
+  if (!layout_at(derived, kRowAlign) || planes_overlap(derived)) return false;
+  p = derived;
+  return true;
 }
 
 void port_gone(uint32_t id) { drop_global(id); }
@@ -1202,6 +1223,13 @@ bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, ui
 void cpu_reads(uint32_t id) {
   Local l;
   if (local(id, &l) && word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, true);
+}
+
+void cpu_writes(uint32_t id) {
+  Local l;
+  if (!local(id, &l)) return;
+  if (word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, false);
+  word(l, kStSeed)->fetch_add(1);
 }
 
 }  // namespace idroid::iosurface

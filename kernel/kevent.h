@@ -12,6 +12,7 @@ namespace idroid::kevent {
 
 trap::Sys kqueue_create();
 bool is_kqueue(int fd);
+bool is_internal_fd(int fd);
 // Register the process's NECP notification source on the existing epoll thread.
 bool watch_network(int fd);
 // After publishing a child or registering an EVFILT_PROC, enable the local
@@ -43,8 +44,10 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a);  // which: 363/369
 // count and the remaining data bytes in *data_left.
 // `manager`: collect only the knotes registered for the event manager (their qos has
 // _PTHREAD_PRIORITY_EVENT_MANAGER_FLAG), else only the others.
+// If requested, snapshot remaining deliverable work before releasing the lock.
+// The exclusive manager must instead recheck after giving up ownership.
 int workq_collect(uint64_t changes, int nchanges, uint64_t list, uint64_t data_buf,
-                  uint64_t data_size, uint64_t* data_left, bool manager);
+                  uint64_t data_size, uint64_t* data_left, bool manager, bool* pending = nullptr);
 
 // Workloops: a thread serves the workloop `id`. Applies `changes` (from
 // THREAD_WORKLOOP_RETURN when `returning`), then collects its events into list (the id

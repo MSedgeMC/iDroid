@@ -3,6 +3,8 @@
 #include "kevent.h"
 
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
@@ -240,7 +242,7 @@ void wl_hash_insert(uint64_t id, int kq) {
 
 int g_epoll = -1;
 pthread_t g_epoll_thread;
-constexpr int kSockBits = 1024;
+constexpr int kSockBits = 65536;
 uint64_t g_sock_connecting[kSockBits / 64];
 // A sparse set of unconnected streams. A dup shares the socket's serial even
 // after the original descriptor is closed, including above kSockBits.
@@ -335,7 +337,9 @@ void activate(int i) {
       threads::workloop_request(q.wl_id, q.wl_qos);
     }
   } else if (q.workq) {
-    threads::kevent_request(is_manager(k.kev.qos));
+    // An in-flight Mach lookup owns this knote. The collector checks for
+    // remaining work after clearing busy, including this activation.
+    if (!k.busy) threads::kevent_request(is_manager(k.kev.qos));
   } else {
     signal_kq(k.kq);
   }
@@ -414,6 +418,19 @@ bool is_sock_connecting(int fd) {
   if (connect_started(fd)) return true;
   // An accepted or inherited socket can already be connected without a local connect.
   if (waiting_socket(fd)) return false;
+  // A TCP socket duplicated or inherited while in non-blocking connect() is in
+  // TCP_SYN_SENT, where getpeername() still returns ENOTCONN. Query TCP_INFO directly
+  // so EVFILT_SOCK arms on it too, while keeping closed and listening TCP sockets quiet.
+  struct tcp_info ti{};
+  socklen_t tilen = sizeof ti;
+  if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &tilen) == 0 && tilen >= 1) {
+    if (ti.tcpi_state != TCP_CLOSE && ti.tcpi_state != TCP_LISTEN) {
+      mark_tracked_fd(fd);
+      set_sock_connecting(fd, true);
+      return true;
+    }
+    return false;
+  }
   sockaddr_storage ss{};
   socklen_t len = sizeof ss;
   return getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &len) == 0;
@@ -898,7 +915,6 @@ constexpr int kRecs = 160;
 Rec g_recs[kRecs];
 std::atomic<uint32_t> g_busy_seq{0};
 uint32_t g_busy_waiters = 0;
-uint32_t g_collecting_thread = 0;  // the workloop thread collecting now (under g_lock)
 std::atomic<uint32_t> g_rec_next{0};
 void record(char what, int kq, const Kev& k, int err = 0) {
   uint32_t i = g_rec_next.fetch_add(1) % kRecs;
@@ -1058,6 +1074,11 @@ int apply(int kq, const Kev& c) {
       k.kev.data = c.data;
       timer_set(k);
     }
+    // A descriptor knote re-added with EV_ADD is watched again if it is still enabled
+    // and inactive (epoll_arm is a no-op if already armed or edge-watched).
+    if (k.enabled && !k.active && !(c.flags & EV_DISABLE) &&
+        (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE))
+      epoll_arm(i);
   }
   if (c.filter == EVFILT_USER) {
     uint32_t ctrl = c.fflags & 0xc0000000u, ff = c.fflags & 0x00ffffffu;
@@ -1100,6 +1121,20 @@ bool wl_stale(const Kev& c) {
   return (cur & mask) != (c.ext[3] & mask);
 }
 
+// EVFILT_WRITE's data in XNU: the room left in the send buffer. Writers size their next
+// write by it (CFNetwork's socket streams, libdispatch's write sources), and 0 reads as a
+// full buffer although the descriptor is writable. Linux's SO_SNDBUF is twice what it
+// queues (the rest is bookkeeping); SIOCOUTQ is what is queued and not yet acknowledged.
+// One at least: epoll said there is room. Not a socket: 0, as before.
+int send_space(int fd) {
+  int buf = 0, queued = 0;
+  socklen_t len = sizeof buf;
+  if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, &len) != 0) return 0;
+  if (ioctl(fd, TIOCOUTQ, &queued) != 0) queued = 0;
+  int room = buf / 2 - queued;
+  return room > 0 ? room : 1;
+}
+
 // Called with g_lock held; may drop it to receive a message.
 bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool stack_data) {
   Knote& k = g_knotes[i];
@@ -1125,13 +1160,18 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
     case EVFILT_WRITE: {
       int fd = static_cast<int>(k.kev.ident);
       int avail = 0;
-      if (k.kev.filter == EVFILT_READ && ioctl(fd, FIONREAD, &avail) != 0) {
-        // A listening socket: the data is its queue's length in XNU, which Linux does not
-        // tell. One at least, or it would not be readable.
-        int listening = 0;
-        socklen_t len = sizeof listening;
-        avail = !getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) && listening ? 1 : 0;
+      if (k.kev.filter == EVFILT_READ) {
+        if (ioctl(fd, FIONREAD, &avail) != 0) {
+          // A listening socket: the data is its queue's length in XNU, which Linux does not
+          // tell. One at least, or it would not be readable.
+          int listening = 0;
+          socklen_t len = sizeof listening;
+          avail = !getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) && listening ? 1 : 0;
+        } else if (avail == 0 && trap::icmp_poll_err_is_readable(fd)) {
+          avail = 56;
+        }
       }
+      if (k.kev.filter == EVFILT_WRITE) avail = send_space(fd);
       out->data = avail;
       k.active = false;
       break;
@@ -1220,7 +1260,9 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
         uint64_t cur;
         memcpy(&cur, reinterpret_cast<void*>(k.kev.ext[1]), 8);
         uint32_t lock_owner = static_cast<uint32_t>(cur) & ~3u;
-        if (lock_owner && (lock_owner | 3u) != g_collecting_thread) {
+        // A preceding Mach receive can drop g_lock and let another workloop
+        // collect. Only this queue's servicer can already own its drain lock.
+        if (lock_owner && (lock_owner | 3u) != g_kqs[k.kq].servicer) {
           k.active = true;  // looked at again when the workloop changes (the unlock pokes it)
           ILOG(kTrap, "  wl thread request %#llx held: queue owned by %#x", (unsigned long long)k.kev.ident,
                lock_owner | 3u);
@@ -1626,7 +1668,6 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
   // (the servicer rescans for work when it finishes), or later activations would see
   // a request outstanding forever and never ask for a thread. Its changes still apply:
   // a thread that served the queue earlier returns with the re-enables of what it handled.
-  bool other_servicer = g_kqs[kq].servicing && g_kqs[kq].servicer != thread;
   if (!returning) g_kqs[kq].requested = false;
   // Changes that fail come back to the thread as EV_ERROR events (libdispatch redrives
   // ESTALE ones), ahead of the ready events.
@@ -1649,7 +1690,9 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
   uint64_t top = data_buf + data_size;
   Kev evs[16];
   for (int i = 0; i < nerr; ++i) evs[i] = errs[i];
-  if (other_servicer) {
+  // Applying a change can drop g_lock (e.g. EV_ENABLE checks a Mach port).
+  // Check the current servicer now, not the one observed before the changes.
+  if (q.servicing && q.servicer != thread) {
     // Only the failed changes go back; the servicer picks up what the changes enabled.
     memcpy(reinterpret_cast<void*>(list), evs, static_cast<size_t>(nerr) * 72);
     memcpy(reinterpret_cast<void*>(list - 8), &id, 8);
@@ -1673,9 +1716,7 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
       }
     }
   }
-  g_collecting_thread = thread;
   int n = nerr + collect(kq, evs + nerr, 16 - nerr, &top, data_buf, true);
-  g_collecting_thread = 0;
   for (int j = 0; j < nheld; ++j) g_knotes[held[j]].enabled = true;
   q.servicing = n > 0;
   q.servicer = n > 0 ? thread : 0;
@@ -1729,7 +1770,7 @@ void socket_waiting(int fd) {
 }
 
 void fd_duplicated(int from, int to) {
-  if (from == to) return;
+  if (from < 0 || to < 0 || from == to) return;
   // A nonblocking connect has already left g_waiting, even before it has a peer.
   if (from < kSockBits && to < kSockBits && g_nwaiting_atomic.load(std::memory_order_acquire) == 0 &&
       !ever_tracked_fd(from) && !ever_tracked_fd(to))
@@ -1785,6 +1826,7 @@ void socket_ready(int fd) {
 }
 
 void fd_gone(int fd) {
+  if (fd < 0) return;
   if (fd < kSockBits && g_nwaiting_atomic.load(std::memory_order_acquire) == 0 && !ever_tracked_fd(fd)) return;
   KevHold h;
   release_queue_fd(fd);
@@ -1861,14 +1903,16 @@ void reset_after_fork() {
   new (&g_lock) Lock();
   g_kev_wakes = nullptr;
   g_busy_waiters = 0;
-  memset(g_sock_connecting, 0, sizeof g_sock_connecting);
+  for (auto& w : g_sock_connecting)
+    if (w) w = 0;
   // Spawn file actions can replace inherited descriptors without fd_closed.
   g_nwaiting = 0;
   g_nwaiting_atomic.store(0, std::memory_order_relaxed);
   g_ntimer_knotes = 0;
   g_timer_next_deadline = UINT64_MAX;
   g_timer_wake_mono_ns = UINT64_MAX;
-  for (auto& w : g_ever_tracked_fd) w.store(0, std::memory_order_relaxed);
+  for (auto& w : g_ever_tracked_fd)
+    if (w.load(std::memory_order_relaxed)) w.store(0, std::memory_order_relaxed);
   // Only what the parent used is written: the tables are megabytes, and a page that is
   // written becomes this process's own (every guest process is a fork of its parent).
   for (int i = 0; i < g_knote_end; ++i) {
@@ -1958,6 +2002,17 @@ trap::Sys kqueue_create() {
     }
   }
   return trap::Sys::fail(d::ENOMEM_);
+}
+
+bool is_internal_fd(int fd) {
+  if (fd < 0) return false;
+  KevHold h;
+  if (fd == g_epoll) return true;
+  if (fd >= kEdgeFdMin) {
+    for (int i = 0; i < g_knote_end; ++i)
+      if (g_knotes[i].used && g_knotes[i].edge_fd == fd) return true;
+  }
+  return false;
 }
 
 // kevent(kq, changelist, nchanges, eventlist, nevents, timeout)
@@ -2146,8 +2201,20 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
   }
 }
 
+static bool workq_pending_locked(bool manager) {
+  if (g_workq_kq < 0) return false;
+  for (uint16_t cur = g_kqs[g_workq_kq].knote_head; cur; cur = g_knotes[cur - 1].kq_next) {
+    Knote& k = g_knotes[cur - 1];
+    // Match collect(): a second worker cannot produce a busy knote. Asking
+    // for one here can chain empty requests until the first lookup returns.
+    if (k.enabled && k.active && !k.busy && is_manager(k.kev.qos) == manager)
+      return true;
+  }
+  return false;
+}
+
 int workq_collect(uint64_t changes, int nchanges, uint64_t list, uint64_t data_buf,
-                  uint64_t data_size, uint64_t* data_left, bool manager) {
+                  uint64_t data_size, uint64_t* data_left, bool manager, bool* pending) {
   KevHold h;
   int kq = workq_kq();
   for (int i = 0; i < nchanges; ++i) {
@@ -2158,6 +2225,7 @@ int workq_collect(uint64_t changes, int nchanges, uint64_t list, uint64_t data_b
   uint64_t top = data_buf + data_size;
   Kev evs[16];
   int n = collect(kq, evs, 16, &top, data_buf, true, manager ? 1 : 0);
+  if (pending) *pending = workq_pending_locked(manager);
   memcpy(reinterpret_cast<void*>(list), evs, static_cast<size_t>(n) * 72);
   for (int i = 0; i < n; ++i)
     ILOG(kTrap, "  kev deliver ident %#llx filter %d flags %#x fflags %#x data %lld",
@@ -2178,13 +2246,7 @@ void workq_apply(uint64_t changes, int nchanges) {
 
 bool workq_pending(bool manager) {
   KevHold h;
-  if (g_workq_kq < 0) return false;
-  for (uint16_t cur = g_kqs[g_workq_kq].knote_head; cur; cur = g_knotes[cur - 1].kq_next) {
-    Knote& k = g_knotes[cur - 1];
-    if (k.enabled && k.active && is_manager(k.kev.qos) == manager)
-      return true;
-  }
-  return false;
+  return workq_pending_locked(manager);
 }
 
 // Every kqueue of this process with its workloop state and its knotes (crash reports).
