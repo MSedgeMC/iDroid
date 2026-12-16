@@ -114,6 +114,8 @@ int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* cou
 // back: what proc_info's thread queries take and give. 0 for one that is not here.
 uint64_t thread_handle(int32_t host_tid);
 int32_t thread_of_handle(uint64_t handle);
+void set_dispatchqueue_offset(uint64_t off);
+bool try_heal_zero_x18_tsd_fault(ucontext_t* uc, uint64_t faddr, uint64_t tsd);
 // Where a system call returns to guest code: stops there while the thread is suspended.
 void stop_if_suspended(ThreadHost* th, ucontext_t* uc);
 
