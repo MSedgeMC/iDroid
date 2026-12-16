@@ -739,6 +739,36 @@ void release_right(uint32_t id, uint8_t right) {
   else if (right == R_SEND_ONCE) notify_send_once(id);
 }
 
+// A reply right taken out of the task when a message to a kernel object is sent, as XNU's
+// mach_msg consumes it before the MIG server runs. It stays in the kernel (with the slot
+// generation that makes it safe) instead of being inserted back into the guest's space.
+struct HeldReplyRight {
+  uint32_t id = 0;
+  uint32_t gen = 0;
+  uint8_t right = R_NONE;
+};
+
+bool copyin(uint32_t name, uint32_t disposition, uint32_t* id_out, uint8_t* right_out);
+
+// Called with g->lock held.
+bool take_reply_right(uint32_t name, uint32_t disposition, HeldReplyRight* out) {
+  *out = {};
+  if (!name) return true;
+  uint32_t id = 0;
+  uint8_t right = R_NONE;
+  if (!copyin(name, disposition, &id, &right)) return false;
+  out->id = id;
+  out->right = right;
+  if (id && id != kDead) out->gen = g->ports[id].gen;
+  return true;
+}
+
+void discard_reply_right(const HeldReplyRight& r) {
+  if (!r.id || r.id == kDead) return;
+  IpcHold h;
+  if (g->ports[r.id].used && g->ports[r.id].gen == r.gen) release_right(r.id, r.right);
+}
+
 void destroy_msg(Msg* m) {
   if (!m) return;
   if (m->io_notifier) {
@@ -2835,6 +2865,44 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
   return MACH_MSG_SUCCESS;
 }
 
+// The reply of a kernel-object request, sent through the right mach_msg took at the send.
+uint64_t kernel_send_right(const HeldReplyRight& reply, const uint8_t* msg, uint32_t size,
+                           uint64_t reply_notifier) {
+  IpcHold h;
+  const uint32_t notifier = port_for_key(reply_notifier);
+  if (!reply.id || reply.id == kDead || !g->ports[reply.id].used ||
+      g->ports[reply.id].gen != reply.gen || !g->ports[reply.id].alive) {
+    if (reply.id && reply.id != kDead && g->ports[reply.id].used &&
+        g->ports[reply.id].gen == reply.gen)
+      release_right(reply.id, reply.right);
+    drop_send(notifier);
+    return MACH_SEND_INVALID_DEST;
+  }
+  uint32_t bits, id;
+  memcpy(&bits, msg, 4);
+  memcpy(&id, msg + 20, 4);
+  Msg* m;
+  uint64_t r = copyin_msg(msg, size, bits & ~0x1F1Fu, 0, id, &m);
+  if (r) {
+    release_right(reply.id, reply.right);
+    drop_send(notifier);
+    return r;
+  }
+  m->sender_pid = 0;
+  m->sender_uid = m->sender_gid = 0;
+  m->sender_ruid = m->sender_rgid = 0;
+  m->sender_auid = -1;
+  m->sender_asid = 100000;
+  m->dest_right = reply.right;
+  if (reply.right == R_SEND) m->dest_send_port = reply.id;
+  if (notifier) {
+    m->descs[0].port = notifier;
+    m->starts_io_interest = true;
+  }
+  enqueue(reply.id, m);
+  return MACH_MSG_SUCCESS;
+}
+
 uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
   if (a.options & 1) {
     uint8_t* buf = reinterpret_cast<uint8_t*>(a.buf);
@@ -2880,21 +2948,37 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     deallocs.run();
     if (send_err) return send_err;
     if (kind != mig::Kobj::kNone) {
+      // The reply right is taken when the message is sent, as XNU does, and held here
+      // until the reply: the guest cannot send with it again meanwhile.
+      HeldReplyRight reply_right{};
+      if (a.local) {
+        IpcHold h;
+        if (!take_reply_right(a.local, (a.bits >> 8) & 0x1F, &reply_right))
+          return MACH_SEND_INVALID_DEST;
+      }
       mig::Request rq{a.bits, a.send_size, a.remote, a.local, a.voucher, a.id, buf + 24};
       rq.kobj_data = kdata;
       rq.kobj_pid = kpid;
-      if (!mig::parse(rq)) return MACH_SEND_INVALID_DATA;
+      if (!mig::parse(rq)) {
+        discard_reply_right(reply_right);
+        return MACH_SEND_INVALID_DATA;
+      }
       uint8_t reply[4096 + 512];  // an io_connect_method reply carries up to 4096 bytes inband
       uint32_t rsize = 0;
       uint64_t reply_notifier = 0;
       mig::serve(c, kind, rq, reply, sizeof reply, &rsize, &reply_notifier);
       ILOG(kTrap, "  kobject %d id %u -> reply %u", static_cast<int>(kind), a.id, rsize);
-      uint32_t local_disp = (a.bits >> 8) & 0x1F;
-      if ((a.local && rsize) || reply_notifier) {
-        uint64_t r = kernel_send(rsize ? a.local : 0, local_disp, reply, rsize, reply_notifier);
-        if (r && a.local && rsize) {
+      if (a.local && rsize) {
+        uint64_t r = kernel_send_right(reply_right, reply, rsize, reply_notifier);
+        if (r) {
           logf("ikernel: MIG %u reply to %#x failed: %#llx", a.id, a.local, (unsigned long long)r);
           return 0x10000009;  // MACH_SEND_INVALID_REPLY
+        }
+      } else {
+        discard_reply_right(reply_right);
+        if (reply_notifier) {
+          IpcHold h;
+          drop_send(port_for_key(reply_notifier));
         }
       }
     }
