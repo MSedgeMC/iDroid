@@ -225,7 +225,8 @@ int main() {
   std::thread call([&] {
     std::vector<uint64_t> out;
     std::vector<uint8_t> struct_out;
-    call_result = gpu::method(gpu::kBundleClient, 0x102 /* free */, {0}, "", 0, out, struct_out);
+    const uint64_t in[] = {0};
+    call_result = gpu::method(gpu::kBundleClient, 0x102 /* free */, in, "", 0, out, struct_out);
     call_done = now_ms();
   });
   // Lets the held handshake finish if the checks below cannot: a failure is a wrong
